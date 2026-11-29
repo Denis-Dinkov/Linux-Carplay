@@ -1,0 +1,278 @@
+/* Decode thread -> paced render thread -> /dev/fbN.
+ * Port of DiPlay's smooth-video path (AndroidMediaSink + FramePacer + PacingDelay + VideoBacklogRecovery)
+ * with libavcodec instead of MediaCodec and the framebuffer instead of a SurfaceView. */
+#include "video.h"
+#include "pacer.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <libavcodec/avcodec.h>
+#include <libswscale/swscale.h>
+#include <linux/fb.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MS 1000000LL
+#define SEC 1000000000LL
+#define IN_CAP 64
+#define BACKLOG 30 /* ~0.5 s at 60 fps: past this the reference chain is dropped and a keyframe requested */
+#define OUT_CAP 6
+#define META 64
+
+typedef struct { uint8_t *data; size_t len; int64_t sender, arrival; } packet;
+typedef struct { AVFrame *f; int64_t target, delay; } ready;
+
+struct video {
+    pthread_t dec_thread, ren_thread;
+    pthread_mutex_t mu;
+    pthread_cond_t in_cv, out_cv, out_space;
+    packet in[IN_CAP];
+    int in_head, in_n;
+    ready out[OUT_CAP];
+    int out_head, out_n;
+    int stop, wait_idr;
+    void (*request_keyframe)(void *);
+    void *ctx;
+
+    frame_pacer pacer;   /* decode thread only */
+    pacing_delay delay;  /* decode thread only */
+    int64_t local[META]; /* local display time by packet pts */
+    AVCodecContext *dec;
+
+    int fb;
+    uint8_t *fbmem;
+    size_t fblen, page_bytes;
+    struct fb_var_screeninfo var;
+    struct fb_fix_screeninfo fix;
+    int page, pages;
+    enum AVPixelFormat fbfmt;
+    struct SwsContext *sws;
+    int sws_w, sws_h, sws_fmt;
+
+    /* stats, under mu */
+    int rx, shown, late, dropped;
+    int64_t max_gap, last_rx, stats_at;
+};
+
+static void sleep_until(int64_t t) {
+    struct timespec ts = {.tv_sec = t / SEC, .tv_nsec = t % SEC};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
+}
+
+static int has_idr(const uint8_t *d, size_t n) {
+    for (size_t i = 0; i + 3 < n; i++)
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 && (d[i + 3] & 0x1f) == 5) return 1;
+    return 0;
+}
+
+static int fb_open(video *v, const char *path) {
+    v->fb = open(path, O_RDWR);
+    if (v->fb < 0) { perror(path); return -1; }
+    if (ioctl(v->fb, FBIOGET_VSCREENINFO, &v->var) < 0) { perror("FBIOGET_VSCREENINFO"); return -1; }
+    /* Ask for two pages so a frame is drawn off-screen and shown with one pan (no tearing). */
+    struct fb_var_screeninfo want = v->var;
+    want.yres_virtual = want.yres * 2;
+    want.yoffset = 0;
+    if (ioctl(v->fb, FBIOPUT_VSCREENINFO, &want) == 0) ioctl(v->fb, FBIOGET_VSCREENINFO, &v->var);
+    if (ioctl(v->fb, FBIOGET_FSCREENINFO, &v->fix) < 0) { perror("FBIOGET_FSCREENINFO"); return -1; }
+    v->page_bytes = (size_t)v->fix.line_length * v->var.yres;
+    v->pages = (v->var.yres_virtual >= v->var.yres * 2 && v->fix.smem_len >= v->page_bytes * 2) ? 2 : 1;
+    v->fblen = v->fix.smem_len;
+    v->fbmem = mmap(NULL, v->fblen, PROT_READ | PROT_WRITE, MAP_SHARED, v->fb, 0);
+    if (v->fbmem == MAP_FAILED) { perror("mmap fb"); v->fbmem = NULL; return -1; }
+    if (v->var.bits_per_pixel == 32)
+        v->fbfmt = v->var.red.offset == 16 ? AV_PIX_FMT_BGR0 : AV_PIX_FMT_RGB0;
+    else if (v->var.bits_per_pixel == 16)
+        v->fbfmt = AV_PIX_FMT_RGB565LE;
+    else { fprintf(stderr, "fb: unsupported %u bpp\n", v->var.bits_per_pixel); return -1; }
+    fprintf(stderr, "fb: %ux%u %ubpp, %d page(s)\n", v->var.xres, v->var.yres, v->var.bits_per_pixel, v->pages);
+    return 0;
+}
+
+static void blit(video *v, const AVFrame *f) {
+    if (!v->sws || f->width != v->sws_w || f->height != v->sws_h || f->format != v->sws_fmt) {
+        sws_freeContext(v->sws);
+        v->sws = sws_getContext(f->width, f->height, f->format, (int)v->var.xres, (int)v->var.yres, v->fbfmt,
+                                SWS_FAST_BILINEAR, NULL, NULL, NULL);
+        v->sws_w = f->width, v->sws_h = f->height, v->sws_fmt = f->format;
+        if (!v->sws) { fprintf(stderr, "video: no scaler for %dx%d fmt %d\n", f->width, f->height, f->format); return; }
+    }
+    int next = v->pages > 1 ? !v->page : 0;
+    uint8_t *dst[4] = {v->fbmem + (size_t)next * v->page_bytes};
+    int stride[4] = {(int)v->fix.line_length};
+    sws_scale(v->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, dst, stride);
+    if (v->pages > 1) {
+        v->var.yoffset = (uint32_t)next * v->var.yres;
+        if (ioctl(v->fb, FBIOPAN_DISPLAY, &v->var) == 0) v->page = next;
+        else v->pages = 1; /* driver refused panning: draw in place from now on */
+    }
+}
+
+static void *decode_main(void *arg) {
+    video *v = arg;
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *fr = av_frame_alloc();
+    int64_t seq = 0;
+    for (;;) {
+        pthread_mutex_lock(&v->mu);
+        while (!v->in_n && !v->stop) pthread_cond_wait(&v->in_cv, &v->mu);
+        if (v->stop) { pthread_mutex_unlock(&v->mu); break; }
+        packet p = v->in[v->in_head];
+        v->in_head = (v->in_head + 1) % IN_CAP;
+        v->in_n--;
+        pthread_mutex_unlock(&v->mu);
+
+        v->local[seq % META] = p.sender ? frame_pacer_local(&v->pacer, p.sender, p.arrival) : 0;
+        pkt->data = p.data;
+        pkt->size = (int)p.len;
+        pkt->pts = seq++;
+        if (avcodec_send_packet(v->dec, pkt) < 0) fprintf(stderr, "video: decoder rejected a frame\n");
+        free(p.data);
+
+        while (avcodec_receive_frame(v->dec, fr) == 0) {
+            int64_t now = mono_ns(), target = 0;
+            int64_t loc = fr->pts == AV_NOPTS_VALUE ? 0 : v->local[fr->pts % META];
+            if (loc) {
+                pacing_delay_frame(&v->delay, now - loc);
+                target = loc + v->delay.nanos;
+            }
+            AVFrame *c = av_frame_alloc();
+            av_frame_move_ref(c, fr);
+            pthread_mutex_lock(&v->mu);
+            while (v->out_n == OUT_CAP && !v->stop) pthread_cond_wait(&v->out_space, &v->mu);
+            if (v->stop) { pthread_mutex_unlock(&v->mu); av_frame_free(&c); goto done; }
+            v->out[(v->out_head + v->out_n++) % OUT_CAP] = (ready){c, target, v->delay.nanos};
+            pthread_cond_signal(&v->out_cv);
+            pthread_mutex_unlock(&v->mu);
+        }
+    }
+done:
+    av_frame_free(&fr);
+    av_packet_free(&pkt);
+    return NULL;
+}
+
+static void *render_main(void *arg) {
+    video *v = arg;
+    for (;;) {
+        pthread_mutex_lock(&v->mu);
+        while (!v->out_n && !v->stop) pthread_cond_wait(&v->out_cv, &v->mu);
+        if (v->stop) { pthread_mutex_unlock(&v->mu); break; }
+        ready r = v->out[v->out_head];
+        v->out_head = (v->out_head + 1) % OUT_CAP;
+        v->out_n--;
+        pthread_cond_signal(&v->out_space);
+        pthread_mutex_unlock(&v->mu);
+
+        int64_t now = mono_ns();
+        int late = r.target <= now; /* no usable time, or left the decoder after its time: show at once */
+        if (!late) sleep_until(r.target);
+        blit(v, r.f);
+        av_frame_free(&r.f);
+
+        pthread_mutex_lock(&v->mu);
+        v->shown++;
+        v->late += late;
+        now = mono_ns();
+        if (now - v->stats_at >= 5 * SEC) {
+            double secs = (double)(now - v->stats_at) / SEC;
+            fprintf(stderr, "video stats rx=%.1ffps shown=%.1ffps late=%d dropped=%d maxGap=%lldms delay=%lldms\n",
+                    v->rx / secs, v->shown / secs, v->late, v->dropped, (long long)(v->max_gap / MS),
+                    (long long)(r.delay / MS));
+            v->rx = v->shown = v->late = v->dropped = 0;
+            v->max_gap = 0;
+            v->stats_at = now;
+        }
+        pthread_mutex_unlock(&v->mu);
+    }
+    return NULL;
+}
+
+video *video_open(const char *fbdev, int fps, void (*request_keyframe)(void *), void *ctx) {
+    video *v = calloc(1, sizeof *v);
+    if (!v) return NULL;
+    v->fb = -1;
+    v->request_keyframe = request_keyframe;
+    v->ctx = ctx;
+    if (fps <= 0) fps = 60;
+    frame_pacer_init(&v->pacer);
+    pacing_delay_init(&v->delay, 3 * SEC / fps + 40 * MS);
+    if (fb_open(v, fbdev) < 0) goto fail;
+
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+    if (!codec || !(v->dec = avcodec_alloc_context3(codec))) { fprintf(stderr, "video: no H.264 decoder\n"); goto fail; }
+    v->dec->flags |= AV_CODEC_FLAG_LOW_DELAY; /* the iPhone sends no B-frames; never hold output */
+    v->dec->thread_count = 2;                 /* Cortex-A7 x2 */
+    v->dec->thread_type = FF_THREAD_SLICE;    /* frame threads would add a frame of latency each */
+    if (avcodec_open2(v->dec, codec, NULL) < 0) { fprintf(stderr, "video: decoder open failed\n"); goto fail; }
+
+    pthread_mutex_init(&v->mu, NULL);
+    pthread_cond_init(&v->in_cv, NULL);
+    pthread_cond_init(&v->out_cv, NULL);
+    pthread_cond_init(&v->out_space, NULL);
+    v->stats_at = mono_ns();
+    pthread_create(&v->dec_thread, NULL, decode_main, v);
+    pthread_create(&v->ren_thread, NULL, render_main, v);
+    return v;
+fail:
+    avcodec_free_context(&v->dec);
+    if (v->fbmem) munmap(v->fbmem, v->fblen);
+    if (v->fb >= 0) close(v->fb);
+    free(v);
+    return NULL;
+}
+
+void video_frame(video *v, const uint8_t *annexb, size_t len, int64_t sender, int64_t arrival) {
+    int idr = has_idr(annexb, len), want_keyframe = 0;
+    pthread_mutex_lock(&v->mu);
+    v->rx++;
+    int64_t gap = arrival - v->last_rx;
+    if (v->last_rx && gap < 2 * SEC && gap > v->max_gap) v->max_gap = gap;
+    v->last_rx = arrival;
+    if (v->in_n >= BACKLOG) {
+        /* Sustained backlog: drop the whole chain rather than single reference frames. */
+        for (; v->in_n; v->in_n--, v->in_head = (v->in_head + 1) % IN_CAP) free(v->in[v->in_head].data);
+        v->dropped += BACKLOG;
+        if (!v->wait_idr) want_keyframe = 1;
+        v->wait_idr = 1;
+    }
+    if (v->wait_idr && !idr) {
+        v->dropped++;
+    } else {
+        uint8_t *copy = malloc(len + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (copy) {
+            memcpy(copy, annexb, len);
+            memset(copy + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+            v->in[(v->in_head + v->in_n++) % IN_CAP] = (packet){copy, len, sender, arrival};
+            v->wait_idr = 0;
+            pthread_cond_signal(&v->in_cv);
+        }
+    }
+    pthread_mutex_unlock(&v->mu);
+    if (want_keyframe && v->request_keyframe) v->request_keyframe(v->ctx);
+}
+
+void video_close(video *v) {
+    if (!v) return;
+    pthread_mutex_lock(&v->mu);
+    v->stop = 1;
+    pthread_cond_broadcast(&v->in_cv);
+    pthread_cond_broadcast(&v->out_cv);
+    pthread_cond_broadcast(&v->out_space);
+    pthread_mutex_unlock(&v->mu);
+    pthread_join(v->dec_thread, NULL);
+    pthread_join(v->ren_thread, NULL);
+    for (; v->in_n; v->in_n--, v->in_head = (v->in_head + 1) % IN_CAP) free(v->in[v->in_head].data);
+    for (; v->out_n; v->out_n--, v->out_head = (v->out_head + 1) % OUT_CAP) av_frame_free(&v->out[v->out_head].f);
+    avcodec_free_context(&v->dec);
+    sws_freeContext(v->sws);
+    munmap(v->fbmem, v->fblen);
+    close(v->fb);
+    free(v);
+}

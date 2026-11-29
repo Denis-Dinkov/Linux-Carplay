@@ -1,0 +1,14 @@
+# Build artifacts
+/diplay
+/replay
+/fake_iphone
+/test_pacer
+/test_proto
+*.o
+
+# VM working files
+vm/cache/
+vm/disk.img
+
+# MFi accessory identity (extracted from the public DiPlay APK; not ours to redistribute)
+mfi/
