@@ -9,6 +9,3 @@
 # VM working files
 vm/cache/
 vm/disk.img
-
-# MFi accessory identity (extracted from the public DiPlay APK; not ours to redistribute)
-mfi/
