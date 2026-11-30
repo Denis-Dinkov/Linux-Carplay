@@ -5,7 +5,9 @@
  * systemd drop-in (/run, gone after a reboot).
  * shortcut: only needed until diplay talks usbmux itself (as DiPlay does); newer usbmuxd with
  * USBMUXD_DEFAULT_DEVICE_MODE=4 needs no shim. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <dlfcn.h>
 
 /* no libusb headers needed: only this one symbol */

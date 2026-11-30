@@ -158,42 +158,6 @@ done:
     return NULL;
 }
 
-static void *render_main(void *arg) {
-    video *v = arg;
-    for (;;) {
-        pthread_mutex_lock(&v->mu);
-        while (!v->out_n && !v->stop) pthread_cond_wait(&v->out_cv, &v->mu);
-        if (v->stop) { pthread_mutex_unlock(&v->mu); break; }
-        ready r = v->out[v->out_head];
-        v->out_head = (v->out_head + 1) % OUT_CAP;
-        v->out_n--;
-        pthread_cond_signal(&v->out_space);
-        pthread_mutex_unlock(&v->mu);
-
-        int64_t now = mono_ns();
-        int late = r.target <= now; /* no usable time, or left the decoder after its time: show at once */
-        if (!late) sleep_until(r.target);
-        blit(v, r.f);
-        av_frame_free(&r.f);
-
-        pthread_mutex_lock(&v->mu);
-        v->shown++;
-        v->late += late;
-        now = mono_ns();
-        if (now - v->stats_at >= 5 * SEC) {
-            double secs = (double)(now - v->stats_at) / SEC;
-            fprintf(stderr, "video stats rx=%.1ffps shown=%.1ffps late=%d dropped=%d maxGap=%lldms delay=%lldms\n",
-                    v->rx / secs, v->shown / secs, v->late, v->dropped, (long long)(v->max_gap / MS),
-                    (long long)(r.delay / MS));
-            v->rx = v->shown = v->late = v->dropped = 0;
-            v->max_gap = 0;
-            v->stats_at = now;
-        }
-        pthread_mutex_unlock(&v->mu);
-    }
-    return NULL;
-}
-
 #include <linux/vt.h>
 #include <signal.h>
 
@@ -244,10 +208,55 @@ static void vt_take(void) {
     fprintf(stderr, "screen: CarPlay on console %d; console %d comes back when it ends\n", n, vt_prev);
 }
 
+static void *render_main(void *arg) {
+    video *v = arg;
+    int64_t last_shown = 0;
+    for (;;) {
+        pthread_mutex_lock(&v->mu);
+        while (!v->out_n && !v->stop) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 1;
+            pthread_cond_timedwait(&v->out_cv, &v->mu, &ts);
+            /* No picture for 3 s (cable pulled, stream stalled): give the screen back to the desktop. */
+            if (!v->out_n && last_shown && mono_ns() - last_shown > 3 * SEC) vt_release();
+        }
+        if (v->stop) { pthread_mutex_unlock(&v->mu); break; }
+        ready r = v->out[v->out_head];
+        v->out_head = (v->out_head + 1) % OUT_CAP;
+        v->out_n--;
+        pthread_cond_signal(&v->out_space);
+        pthread_mutex_unlock(&v->mu);
+
+        int64_t now = mono_ns();
+        int late = r.target <= now; /* no usable time, or left the decoder after its time: show at once */
+        if (!late) sleep_until(r.target);
+        vt_take(); /* only once a picture exists: never a black console waiting for CarPlay */
+        blit(v, r.f);
+        last_shown = mono_ns();
+        av_frame_free(&r.f);
+
+        pthread_mutex_lock(&v->mu);
+        v->shown++;
+        v->late += late;
+        now = mono_ns();
+        if (now - v->stats_at >= 5 * SEC) {
+            double secs = (double)(now - v->stats_at) / SEC;
+            fprintf(stderr, "video stats rx=%.1ffps shown=%.1ffps late=%d dropped=%d maxGap=%lldms delay=%lldms\n",
+                    v->rx / secs, v->shown / secs, v->late, v->dropped, (long long)(v->max_gap / MS),
+                    (long long)(r.delay / MS));
+            v->rx = v->shown = v->late = v->dropped = 0;
+            v->max_gap = 0;
+            v->stats_at = now;
+        }
+        pthread_mutex_unlock(&v->mu);
+    }
+    return NULL;
+}
+
 video *video_open(const char *fbdev, int fps, void (*request_keyframe)(void *), void *ctx) {
     video *v = calloc(1, sizeof *v);
     if (!v) return NULL;
-    vt_take();
     v->fb = -1;
     v->request_keyframe = request_keyframe;
     v->ctx = ctx;
