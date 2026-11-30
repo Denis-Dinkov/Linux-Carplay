@@ -1171,6 +1171,20 @@ int airplay_serve(const ap_config *cfg, int port) {
         if (s->fd < 0) { free(s); if (errno == EINTR) continue; return -1; }
         int on = 1;
         setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+        /* A pulled cable or a phone out of Wi-Fi range sends no FIN: without these the session (decoder,
+           buffers, the screen) would wait forever. Idle 5 s, then 3 probes 2 s apart; unacked data 10 s. */
+        int idle = 5, intvl = 2, cnt = 3;
+        unsigned user_timeout = 10000;
+        setsockopt(s->fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+#ifdef TCP_KEEPIDLE
+        setsockopt(s->fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+        setsockopt(s->fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+        setsockopt(s->fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#endif
+#ifdef TCP_USER_TIMEOUT
+        setsockopt(s->fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout, sizeof user_timeout);
+#endif
+        (void)idle, (void)intvl, (void)cnt, (void)user_timeout;
         s->cfg = cfg;
         s->pair = pairing_new(&cfg->id, cfg->state_dir);
         s->ev_fd = s->scr_fd = s->scr_listen = s->data_fd = s->data_listen = s->keepalive_fd = -1;

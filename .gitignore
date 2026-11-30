@@ -14,3 +14,4 @@ vm/disk.img
 /soak.csv
 vm/soak.csv
 /diplay.log
+/soak-logs/

@@ -73,7 +73,8 @@ echo "=== 3. reconnect: $RECONNECTS abrupt drops ==="
 R0=$(rss $D); R0=${R0:-0}
 i=0
 while [ $i -lt $RECONNECTS ]; do
-    fake -t 30 >/dev/null 2>&1 &
+    # the binary itself, not the fake() wrapper: kill -9 must hit fake_iphone, not a subshell around it
+    ./fake_iphone -v "$W/test.h264" -f $FPS -c $M -I 7001 -t 30 >/dev/null 2>&1 &
     F=$!
     sleep $((2 + i % 5))
     kill -9 $F 2>/dev/null; wait $F 2>/dev/null
@@ -81,7 +82,9 @@ while [ $i -lt $RECONNECTS ]; do
     kill -0 $D 2>/dev/null || { fail "diplay died at reconnect $i (see $W/soak-diplay.log)"; break; }
     i=$((i + 1))
 done
+sleep 15 # every dropped session should be gone by now
 R1=$(rss $D); R1=${R1:-0}
+echo "sessions started $(grep -c 'airplay: control connection from' "$W/soak-diplay.log"), ended $(grep -cE 'airplay: session from .* ended' "$W/soak-diplay.log")"
 fake -t 10 >"$W/final-fake.log" 2>&1
 grep -q PASS "$W/final-fake.log" || fail "no clean session after the drops"
 kill $D 2>/dev/null; kill $S 2>/dev/null
@@ -97,6 +100,7 @@ awk '/video stats/{for(i=1;i<=NF;i++){if($i~/^dropped=/){split($i,a,"=");d+=a[2]
      END{printf "video dropped=%d late=%d, audio underruns=%d xruns=%d\n",d,l,u,xr}' "$W/soak-diplay.log"
 grep -iE "runtime error|Illegal|Segmentation" "$W/soak-diplay.log" | head
 cp "$W/soak.csv" "$SRC/soak.csv" 2>/dev/null
+mkdir -p "$SRC/soak-logs" && cp "$W"/*.log "$SRC/soak-logs/" 2>/dev/null
 [ $FAIL = 0 ] && echo "SOAK PASS" || echo "SOAK FAIL"
 # leave the normal build behind (with the wired USB support when libimobiledevice is installed)
 make -s clean && make -s all >/dev/null 2>&1
