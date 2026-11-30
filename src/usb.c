@@ -144,13 +144,27 @@ static void usbmuxd_carplay_mode(void) {
                "systemctl restart usbmuxd >/dev/null 2>&1") != 0 &&
         system("killall usbmuxd >/dev/null 2>&1; sleep 1; USBMUXD_DEFAULT_DEVICE_MODE=4 usbmuxd >/dev/null 2>&1") != 0)
         LOG("usb: could not restart usbmuxd; it may switch the iPhone out of CarPlay mode");
-    sleep(5); /* usbmuxd re-reads the iPhone and switches its mode */
 }
 
 int usb_select_carplay(void) {
     char dev[256];
     usbmuxd_carplay_mode();
     if (wait_apple(dev, sizeof dev, 30)) { LOG("usb: no iPhone on USB"); return -1; }
+    /* usbmuxd in mode 4 sends the CarPlay mode request and selects the configuration itself; doing it in
+       parallel races it (udev resets the configuration on every re-enumeration), so first just wait for it. */
+    for (int t = 0; t < 20; t++) {
+        bytes d = {0};
+        int full = 0, cfg = find_apple(dev, sizeof dev) || read_descriptors(dev, &d) ? -1 : usb_carplay_config(d.b, d.n, &full);
+        bytes_free(&d);
+        if (cfg >= 0 && full && current_config(dev) == cfg) {
+            LOG("usb: %s in CarPlay configuration %d", dev, cfg);
+            sleep(2); /* let usbmuxd finish claiming the multiplexor */
+            return 0;
+        }
+        sleep(1);
+    }
+    LOG("usb: usbmuxd did not switch the iPhone to CarPlay mode; doing it directly");
+    if (wait_apple(dev, sizeof dev, 10)) { LOG("usb: no iPhone on USB"); return -1; }
     for (int requested = 0;; requested = 1) {
         bytes d = {0};
         int full = 0, cfg = read_descriptors(dev, &d) ? -1 : usb_carplay_config(d.b, d.n, &full);

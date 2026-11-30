@@ -96,7 +96,11 @@ static void vt_take(void) {
     int n = 0;
     char path[32];
     if ((vt_ctl = open("/dev/tty0", O_RDWR)) < 0) return; /* no consoles (or not root): draw where we are */
-    if (ioctl(vt_ctl, VT_GETSTATE, &st) || ioctl(vt_ctl, VT_OPENQRY, &n) || n <= 0) return;
+    if (ioctl(vt_ctl, VT_GETSTATE, &st)) return;
+    /* not VT_OPENQRY's first free one: on Ubuntu that is tty1, where GDM's login screen lives */
+    for (int v = 8; v < 16 && !n; v++)
+        if (!(st.v_state & (1 << v)) && v != st.v_active) n = v;
+    if (!n && (ioctl(vt_ctl, VT_OPENQRY, &n) || n <= 0)) return;
     snprintf(path, sizeof path, "/dev/tty%d", n);
     if ((vt_tty = open(path, O_RDWR)) < 0) return;
     vt_prev = st.v_active;
