@@ -111,6 +111,11 @@ static void blit(video *v, const AVFrame *f) {
         v->var.yoffset = (uint32_t)next * v->var.yres;
         if (ioctl(v->fb, FBIOPAN_DISPLAY, &v->var) == 0) v->page = next;
         else v->pages = 1; /* driver refused panning: draw in place from now on */
+    } else {
+        /* A pan to the same page is how DRM fbdev learns the frame changed: Intel panels with Panel Self
+           Refresh otherwise keep the old picture (black) until the console prints something. */
+        v->var.yoffset = 0;
+        ioctl(v->fb, FBIOPAN_DISPLAY, &v->var);
     }
 }
 
