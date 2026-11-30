@@ -2,6 +2,7 @@
 #include "airplay.h"
 #include "mdns.h"
 #include "touch.h"
+#include "usb.h"
 #include "util.h"
 #ifdef HAVE_BT
 #include "bt.h"
@@ -28,7 +29,9 @@ static void usage(void) {
             "  -B AA:BB:CC:DD:EE:FF     the paired iPhone's Bluetooth address\n"
             "  -L AA:BB:CC:DD:EE:FF     this head unit's Bluetooth address (default: hci0)\n"
             "  -I port                  test only: accept the iAP2 bootstrap over TCP instead of Bluetooth\n"
-            "  -u                       wired USB link (shorter music buffer)\n");
+            "wired USB CarPlay (plug the iPhone in; no -S/-K/-B needed):\n"
+            "  -u                       trigger CarPlay and run over the iPhone's USB NCM interface (auto-detected)\n"
+            "  -u -w usb0               same, but use the named interface instead of auto-detecting\n");
 }
 
 static int parse_mac(const char *s, uint8_t mac[6]) {
@@ -89,7 +92,7 @@ int main(int argc, char **argv) {
         case 'W': cfg.width = atoi(optarg); break;
         case 'H': cfg.height = atoi(optarg); break;
         case 'f': cfg.fps = atoi(optarg); break;
-        case 'u': cfg.wireless = 0; break;
+        case 'u': cfg.wireless = 0; iap.wired = 1; break;
         case 'r': cfg.right_hand_drive = 1; break;
         case 'P': port = atoi(optarg); break;
         case 'w': iface = optarg; break;
@@ -109,14 +112,23 @@ int main(int argc, char **argv) {
     if (mfi_spec && !(cfg.mfi = mfi_open(mfi_spec))) return 1;
     if (!cfg.mfi) LOG("warning: no MFi source (-m); the iPhone will refuse CarPlay");
 
-    static char bt_text[18], pk_hex[65], ip_text[INET_ADDRSTRLEN];
+    static char bt_text[18], pk_hex[65], ip_text[INET_ADDRSTRLEN], usb_if[IFNAMSIZ];
     snprintf(bt_text, sizeof bt_text, "%s", cfg.device_id);
+    if (iap.wired) {
+        /* Wired: trigger CarPlay, then run the same engine over the iPhone's NCM interface (usb0). */
+        struct in_addr a;
+        usb_trigger();
+        if (!iface) {
+            if (usb_wait_iface(usb_if, sizeof usb_if, &a, 30)) return 1;
+            iface = usb_if;
+        }
+    }
     if (iface) {
         /* Wireless: the receiver is known by its hotspot interface (DiPlay uses the hotspot BSSID). */
         struct in_addr addr;
         uint8_t mac[6];
         if (iface_info(iface, &addr, mac)) { LOG("%s has no IPv4 address: start the hotspot first", iface); return 1; }
-        if (!iap.ssid || !iap.passphrase) { LOG("wireless needs -S ssid and -K passphrase"); return 1; }
+        if (!iap.wired && (!iap.ssid || !iap.passphrase)) { LOG("wireless needs -S ssid and -K passphrase"); return 1; }
         snprintf(cfg.device_id, sizeof cfg.device_id, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3],
                  mac[4], mac[5]);
         inet_ntop(AF_INET, &addr, ip_text, sizeof ip_text);

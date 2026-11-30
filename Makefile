@@ -12,10 +12,16 @@ BT_SRC = src/bt.c
 BT_FLAGS = -DHAVE_BT $(shell pkg-config --cflags --libs bluez)
 endif
 
+# Wired USB trigger via libimobiledevice (lockdown CarKit). Build IMD=1 where the iPhone needs the nudge;
+# without it, wired still runs once the iPhone exposes its NCM interface on its own.
+ifeq ($(IMD),1)
+IMD_FLAGS = -DHAVE_IMOBILEDEVICE $(shell pkg-config --cflags --libs libimobiledevice-1.0)
+endif
+
 all: diplay replay fake_iphone test_pacer test_proto
 
-diplay: src/main.c src/airplay.c src/mdns.c src/touch.c src/video.c src/audio.c src/pacer.c $(PROTO) $(IAP2) $(BT_SRC)
-	$(CC) $(CFLAGS) $^ -o $@ $(MEDIA) $(SSL) $(BT_FLAGS) -lpthread -lm
+diplay: src/main.c src/airplay.c src/mdns.c src/touch.c src/video.c src/audio.c src/pacer.c src/usb.c $(PROTO) $(IAP2) $(BT_SRC)
+	$(CC) $(CFLAGS) $^ -o $@ $(MEDIA) $(SSL) $(BT_FLAGS) $(IMD_FLAGS) -lpthread -lm
 
 replay: src/pacer.c src/video.c src/audio.c tools/replay.c
 	$(CC) $(CFLAGS) $^ -o $@ $(MEDIA) -lpthread -lm

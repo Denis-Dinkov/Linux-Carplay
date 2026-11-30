@@ -17,6 +17,7 @@ typedef struct {
     /* the Wi-Fi network the iPhone joins, and where it finds AirPlay */
     const char *ssid, *passphrase, *ip;
     int channel, security; /* security: 0 none, 2 WPA/WPA2, 3 WPA3 transition, 4 WPA3 */
+    int wired;             /* USB: the NCM link is already up, so skip the Wi-Fi join / wireless transport */
     int airplay_port;
     const char *device_id, *public_key_hex, *source_version;
     mfi *mfi;

@@ -24,7 +24,7 @@ Bonroad 7" Linux медия (платка SY-9010-V2.2, Audi A4 B7). Код на
 | Bluetooth RFCOMM към iPhone (BlueZ) | `BluetoothRfcommDuplexStream` | `src/bt.c` | написано, без тест (VM няма Bluetooth) |
 | Bonjour: обявяване `_airplay._tcp`, намиране на iPhone, `/ctrl-int/1/connect` | `CarPlayBonjour` | `src/mdns.c` | обявяването работи; намирането не е тествано |
 | Wi-Fi точка за достъп (AIC8800DL) | `WirelessHotspotManager` | `scripts/hotspot.sh` | скрипт с hostapd, без тест |
-| Кабел USB (NCM) | `transport/` | — | последно |
+| Кабел USB (NCM) | `transport/` | `src/usb.c` | готово, без тест с iPhone (тригерът иска истинско устройство) |
 
 ## Програмата
 
@@ -45,6 +45,22 @@ scripts/hotspot.sh wlan0 DiPlay "дълга-парола" 36 AA:BB:CC:DD:EE:FF -
 Скриптът вдига точка за достъп с hostapd и udhcpd, после пуска `diplay -w wlan0 -S … -K … -C … -B <iPhone>`.
 diplay се свързва с iPhone по Bluetooth, минава iAP2 (идентификация, MFi, Wi-Fi данни, старт на сесия),
 iPhone влиза в мрежата и отваря AirPlay; iAP2 продължава в тунела вътре в AirPlay.
+
+Кабел (iPhone на USB):
+
+```sh
+make IMD=1           # с тригера през libimobiledevice
+./diplay -m local:mfi -t /dev/input/event0 -u
+```
+
+На Linux ядрото (`cdc_ncm`) и usbmuxd вършат USB мултиплексирането, което DiPlay прави сам на Android, затова
+кабелната връзка преизползва целия безжичен двигател: `-u` подканва iPhone към CarPlay (lockdown CarKit през
+libimobiledevice), той вдига USB мрежов интерфейс (`usb0`, NCM) с реален IP, а mDNS + AirPlay + iAP2 тунелът
+работят по него точно както по Wi-Fi — без hotspot, SSID или Bluetooth. Без `IMD=1` все пак тръгва, ако iPhone
+сам покаже NCM. `make` строи и без libimobiledevice; само `-u` без тригер чака интерфейса.
+
+Непроверено на истински iPhone: точното име на CarKit услугата (`src/usb.c`) и дали iPhone иска USB-транспорт в
+идентификацията. Ако `usb0` не се вдигне, това са двете места за проверка на устройството.
 
 ## Тестова виртуална машина
 

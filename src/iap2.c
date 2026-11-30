@@ -426,8 +426,9 @@ static void send_identification(ctl *c) {
     p_str(&b, 3, cfg->serial);
     p_str(&b, 4, cfg->firmware);
     p_str(&b, 5, cfg->hardware);
-    u16_list(c, &b, 6, sent, sizeof sent / sizeof *sent, sent_wireless, 1);
-    u16_list(c, &b, 7, received, sizeof received / sizeof *received, received_wireless, 3);
+    size_t nsw = cfg->wired ? 0 : 1, nrw = cfg->wired ? 0 : 3; /* wired: no Wi-Fi config / wireless-transport messages */
+    u16_list(c, &b, 6, sent, sizeof sent / sizeof *sent, sent_wireless, nsw);
+    u16_list(c, &b, 7, received, sizeof received / sizeof *received, received_wireless, nrw);
     p_u8(&b, 8, 0);   /* power: none over wireless */
     p_u16(&b, 9, 20); /* max current draw */
     size_t g = p_begin(&b, 10); /* external accessory protocol */
@@ -445,14 +446,16 @@ static void send_identification(ctl *c) {
     p_str(&b, 4, "blue");
     p_void(&b, 5);
     p_end(&b, g);
-    g = p_begin(&b, 24); /* wireless CarPlay transport component */
-    p_u16(&b, 0, 1);
-    p_str(&b, 1, cfg->ssid);
-    p_void(&b, 2);
-    p_u16(&b, 3, 1);
-    p_void(&b, 4);
-    p_void(&b, 5);
-    p_end(&b, g);
+    if (!cfg->wired) { /* over USB the NCM link is already up: no Wi-Fi network to advertise or join */
+        g = p_begin(&b, 24); /* wireless CarPlay transport component */
+        p_u16(&b, 0, 1);
+        p_str(&b, 1, cfg->ssid);
+        p_void(&b, 2);
+        p_u16(&b, 3, 1);
+        p_void(&b, 4);
+        p_void(&b, 5);
+        p_end(&b, g);
+    }
     g = p_begin(&b, 30); /* route guidance display */
     p_u16(&b, 0, 42);
     p_str(&b, 1, "RouteGuidance");
@@ -468,6 +471,7 @@ static void send_identification(ctl *c) {
 }
 
 static void send_wifi(ctl *c) {
+    if (c->cfg->wired) return; /* no Wi-Fi join over USB */
     bytes b = {0};
     p_str(&b, 1, c->cfg->ssid);
     p_str(&b, 2, c->cfg->passphrase);
@@ -479,6 +483,7 @@ static void send_wifi(ctl *c) {
 }
 
 static void send_start_session(ctl *c) {
+    if (c->cfg->wired) return; /* AirPlay is already reachable over the NCM link */
     bytes b = {0};
     size_t g = p_begin(&b, 1);
     p_str(&b, 0, c->cfg->ssid);
