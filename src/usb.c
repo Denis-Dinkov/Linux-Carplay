@@ -176,8 +176,12 @@ int usb_select_carplay(void) {
            so that configuration is only a fallback once the mode request was tried. */
         if (cfg >= 0 && (full || requested)) {
             LOG("usb: %s CarPlay configuration %d%s", dev, cfg, full ? "" : " (without Apple Ethernet)");
+            static int restarted;
+            int changed = current_config(dev) != cfg;
             if (set_config(dev, cfg)) return -1;
-            usbmuxd_restart(); /* it lost the iPhone when the configuration changed under it */
+            /* usbmuxd lost the iPhone when the configuration changed under it; once per run in any case,
+               since an earlier run may have left it that way */
+            if (changed || !restarted++) usbmuxd_restart();
             return 0;
         }
         if (requested) { LOG("usb: the iPhone offers no CarPlay configuration"); return -1; }
@@ -330,6 +334,7 @@ int usb_run_iap2(const iap2_config *cfg) {
     int r = -1;
     /* An unpaired iPhone shows "Trust This Computer?" on the first handshake; keep asking until it is answered. */
     lockdownd_error_t le = LOCKDOWN_E_UNKNOWN_ERROR;
+    service_error_t se;
     for (int t = 0; t < 120; t++) {
         le = lockdownd_client_new_with_handshake(dev, &cl, "diplay");
         if (le == LOCKDOWN_E_SUCCESS) break;
@@ -338,11 +343,12 @@ int usb_run_iap2(const iap2_config *cfg) {
     }
     if (le != LOCKDOWN_E_SUCCESS) {
         LOG("usb: lockdown handshake failed (error %d): the iPhone was not trusted", le);
-    } else if (lockdownd_start_service(cl, "com.apple.carkit.service", &svc) != LOCKDOWN_E_SUCCESS || !svc) {
-        LOG("usb: could not start com.apple.carkit.service");
-    } else if (service_client_new(dev, svc, &sc) != SERVICE_E_SUCCESS ||
-               (svc->ssl_enabled && service_enable_ssl(sc) != SERVICE_E_SUCCESS)) {
-        LOG("usb: could not connect to com.apple.carkit.service");
+    } else if ((le = lockdownd_start_service(cl, "com.apple.carkit.service", &svc)) != LOCKDOWN_E_SUCCESS || !svc) {
+        LOG("usb: could not start com.apple.carkit.service (error %d)", le);
+    } else if ((se = service_client_new(dev, svc, &sc)) != SERVICE_E_SUCCESS) {
+        /* service_client_new already does the TLS handshake when ssl_enabled; a second one fails */
+        LOG("usb: could not connect to com.apple.carkit.service (error %d, port %d, ssl %d)", se, svc->port,
+            svc->ssl_enabled);
     } else {
         LOG("usb: com.apple.carkit.service open; starting iAP2");
         /* the Lockdown session stays open for the service's lifetime, as in DiPlay */
