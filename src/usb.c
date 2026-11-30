@@ -219,9 +219,40 @@ static int bring_up(const char *ifname, uint8_t mac[6]) {
     return ok ? 0 : -1;
 }
 
+/* When usbmuxd (not sysfs) selected the configuration, cdc_ncm may stay unbound from the NCM interfaces.
+   Logs every interface of the active configuration and binds cdc_ncm to the NCM control interface. */
+static void ncm_bind(void) {
+    char dev[256], prefix[260], cls[8], sub[8], path[PATH_MAX], target[PATH_MAX];
+    if (find_apple(dev, sizeof dev)) return;
+    if (system("modprobe cdc_ncm >/dev/null 2>&1")) LOG("usb: modprobe cdc_ncm failed");
+    snprintf(prefix, sizeof prefix, "%s:", dev);
+    DIR *d = opendir(SYS_USB);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, prefix, strlen(prefix))) continue;
+        if (read_attr(e->d_name, "bInterfaceClass", cls, sizeof cls) ||
+            read_attr(e->d_name, "bInterfaceSubClass", sub, sizeof sub))
+            continue;
+        snprintf(path, sizeof path, SYS_USB "/%s/driver", e->d_name);
+        long r = readlink(path, target, sizeof target - 1);
+        const char *drv = "none";
+        if (r > 0) { target[r] = 0; drv = strrchr(target, '/') ? strrchr(target, '/') + 1 : target; }
+        LOG("usb: interface %s class %s/%s driver %s", e->d_name, cls, sub, drv);
+        if (!strcmp(cls, "02") && !strcmp(sub, "0d") && r <= 0) {
+            FILE *f = fopen("/sys/bus/usb/drivers/cdc_ncm/bind", "w");
+            int ok = f && fprintf(f, "%s\n", e->d_name) > 0;
+            if (f && fclose(f)) ok = 0;
+            LOG("usb: binding cdc_ncm to %s %s", e->d_name, ok ? "done" : "failed");
+        }
+    }
+    closedir(d);
+}
+
 int usb_wait_ncm(char *name, size_t name_n, char *ip6, size_t ip6_n, uint8_t mac[6], int timeout_s) {
     name[0] = 0;
     for (int t = 0; t <= timeout_s; t++) {
+        if (!name[0] && t == 8) ncm_bind();
         if (!name[0]) {
             struct if_nameindex *list = if_nameindex();
             for (struct if_nameindex *p = list; p && p->if_index; p++)
