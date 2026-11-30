@@ -71,52 +71,6 @@ static void *iap2_tcp_main(void *arg) {
     return NULL;
 }
 
-#ifdef __linux__
-#include <fcntl.h>
-#include <linux/kd.h>
-#include <linux/vt.h>
-
-/* The picture goes to /dev/fb0, which a desktop (X/Wayland) covers. Switching to a free text console
-   makes the desktop let go of the screen; the previous console comes back on exit. */
-static int vt_ctl = -1, vt_tty = -1, vt_prev = -1;
-
-static void vt_restore(void) {
-    if (vt_tty >= 0) ioctl(vt_tty, KDSETMODE, KD_TEXT);
-    if (vt_ctl >= 0 && vt_prev > 0) ioctl(vt_ctl, VT_ACTIVATE, vt_prev);
-}
-
-static void vt_signal(int sig) {
-    (void)sig;
-    vt_restore();
-    _exit(0);
-}
-
-static void vt_take(void) {
-    struct vt_stat st;
-    int n = 0;
-    char path[32];
-    if ((vt_ctl = open("/dev/tty0", O_RDWR)) < 0) return; /* no consoles (or not root): draw where we are */
-    if (ioctl(vt_ctl, VT_GETSTATE, &st)) return;
-    /* not VT_OPENQRY's first free one: on Ubuntu that is tty1, where GDM's login screen lives */
-    for (int v = 8; v < 16 && !n; v++)
-        if (!(st.v_state & (1 << v)) && v != st.v_active) n = v;
-    if (!n && (ioctl(vt_ctl, VT_OPENQRY, &n) || n <= 0)) return;
-    snprintf(path, sizeof path, "/dev/tty%d", n);
-    if ((vt_tty = open(path, O_RDWR)) < 0) return;
-    vt_prev = st.v_active;
-    ioctl(vt_ctl, VT_ACTIVATE, n);
-    ioctl(vt_ctl, VT_WAITACTIVE, n);
-    ioctl(vt_tty, KDSETMODE, KD_GRAPHICS); /* no text console or cursor drawn over the video */
-    atexit(vt_restore);
-    signal(SIGINT, vt_signal);
-    signal(SIGTERM, vt_signal);
-    signal(SIGHUP, vt_signal);
-    LOG("screen: switched to console %d (back to %d on exit; Ctrl+Alt+F%d returns early)", n, vt_prev, vt_prev);
-}
-#else
-static void vt_take(void) {}
-#endif
-
 /* Wired control channel: one iAP2 session per plug-in, again after the iPhone comes back. */
 static void *usb_main(void *arg) {
     for (;;) {
@@ -225,7 +179,6 @@ int main(int argc, char **argv) {
         if (!phone && !iap_port) LOG("warning: no iPhone Bluetooth address (-B); waiting for one to find us");
     }
     cfg.bt_mac = bt_text;
-    vt_take();
     if (touch) touch_start(touch);
     return airplay_serve(&cfg, port) ? 1 : 0;
 }

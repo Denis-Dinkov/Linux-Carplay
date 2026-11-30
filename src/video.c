@@ -194,9 +194,55 @@ static void *render_main(void *arg) {
     return NULL;
 }
 
+#include <linux/kd.h>
+#include <linux/vt.h>
+#include <signal.h>
+
+/* A desktop (X/Wayland) covers /dev/fb0. While a screen stream runs, switch to a free text console so the
+   desktop lets go of the display; switch back when the stream ends, so nothing stays black without CarPlay. */
+static int vt_ctl = -1, vt_tty = -1, vt_prev = -1;
+
+static void vt_release(void) {
+    if (vt_tty >= 0) { ioctl(vt_tty, KDSETMODE, KD_TEXT); close(vt_tty); vt_tty = -1; }
+    if (vt_ctl >= 0 && vt_prev > 0) ioctl(vt_ctl, VT_ACTIVATE, vt_prev);
+    vt_prev = -1;
+}
+
+static void vt_signal(int sig) {
+    (void)sig;
+    vt_release();
+    _exit(0);
+}
+
+static void vt_take(void) {
+    struct vt_stat st;
+    int n = 0;
+    char path[32];
+    if (vt_ctl < 0) {
+        if ((vt_ctl = open("/dev/tty0", O_RDWR)) < 0) return; /* no consoles (or not root): draw where we are */
+        atexit(vt_release);
+        signal(SIGINT, vt_signal);
+        signal(SIGTERM, vt_signal);
+        signal(SIGHUP, vt_signal);
+    }
+    if (vt_tty >= 0 || ioctl(vt_ctl, VT_GETSTATE, &st)) return;
+    /* not VT_OPENQRY's first free one: on Ubuntu that is tty1, where GDM's login screen lives */
+    for (int i = 8; i < 16 && !n; i++)
+        if (!(st.v_state & (1 << i)) && i != st.v_active) n = i;
+    if (!n && (ioctl(vt_ctl, VT_OPENQRY, &n) || n <= 0)) return;
+    snprintf(path, sizeof path, "/dev/tty%d", n);
+    if ((vt_tty = open(path, O_RDWR)) < 0) return;
+    vt_prev = st.v_active;
+    ioctl(vt_ctl, VT_ACTIVATE, n);
+    ioctl(vt_ctl, VT_WAITACTIVE, n);
+    ioctl(vt_tty, KDSETMODE, KD_GRAPHICS); /* no text console or cursor drawn over the video */
+    fprintf(stderr, "screen: CarPlay on console %d; console %d comes back when it ends\n", n, vt_prev);
+}
+
 video *video_open(const char *fbdev, int fps, void (*request_keyframe)(void *), void *ctx) {
     video *v = calloc(1, sizeof *v);
     if (!v) return NULL;
+    vt_take();
     v->fb = -1;
     v->request_keyframe = request_keyframe;
     v->ctx = ctx;
@@ -225,6 +271,7 @@ fail:
     if (v->fbmem) munmap(v->fbmem, v->fblen);
     if (v->fb >= 0) close(v->fb);
     free(v);
+    vt_release();
     return NULL;
 }
 
@@ -275,4 +322,5 @@ void video_close(video *v) {
     munmap(v->fbmem, v->fblen);
     close(v->fb);
     free(v);
+    vt_release();
 }
