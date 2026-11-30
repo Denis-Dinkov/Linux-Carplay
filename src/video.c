@@ -194,7 +194,6 @@ static void *render_main(void *arg) {
     return NULL;
 }
 
-#include <linux/kd.h>
 #include <linux/vt.h>
 #include <signal.h>
 
@@ -203,7 +202,11 @@ static void *render_main(void *arg) {
 static int vt_ctl = -1, vt_tty = -1, vt_prev = -1;
 
 static void vt_release(void) {
-    if (vt_tty >= 0) { ioctl(vt_tty, KDSETMODE, KD_TEXT); close(vt_tty); vt_tty = -1; }
+    if (vt_tty >= 0) {
+        if (write(vt_tty, "\033[?25h", 6) < 0) { /* cursor back; nothing else to undo */ }
+        close(vt_tty);
+        vt_tty = -1;
+    }
     if (vt_ctl >= 0 && vt_prev > 0) ioctl(vt_ctl, VT_ACTIVATE, vt_prev);
     vt_prev = -1;
 }
@@ -235,7 +238,9 @@ static void vt_take(void) {
     vt_prev = st.v_active;
     ioctl(vt_ctl, VT_ACTIVATE, n);
     ioctl(vt_ctl, VT_WAITACTIVE, n);
-    ioctl(vt_tty, KDSETMODE, KD_GRAPHICS); /* no text console or cursor drawn over the video */
+    /* Stay in KD_TEXT: only a text console makes the kernel scan out /dev/fb0 again after a desktop let go
+       (KD_GRAPHICS left a real laptop black). Clear it and hide the cursor instead. */
+    if (write(vt_tty, "\033[2J\033[H\033[?25l", 13) < 0) { /* nothing to undo */ }
     fprintf(stderr, "screen: CarPlay on console %d; console %d comes back when it ends\n", n, vt_prev);
 }
 
