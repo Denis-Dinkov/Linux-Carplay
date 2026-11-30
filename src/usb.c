@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <limits.h>
@@ -10,6 +11,7 @@
 #include <netinet/in.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/usbdevice_fs.h>
@@ -115,7 +117,7 @@ static int current_config(const char *dev) {
     return read_attr(dev, "bConfigurationValue", cur, sizeof cur) ? -1 : atoi(cur);
 }
 
-/* usbmuxd may be switching configurations at the same moment, so allow it a few seconds to settle. */
+/* udev or usbmuxd may be switching configurations at the same moment, so allow a few seconds to settle. */
 static int set_config(const char *dev, int value) {
     for (int t = 0; t < 10; t++) {
         if (current_config(dev) == value) return 0;
@@ -131,40 +133,41 @@ static int set_config(const char *dev, int value) {
     return -1;
 }
 
-/* usbmuxd switches every iPhone back to its initial mode unless told otherwise (USBMUXD_DEFAULT_DEVICE_MODE,
-   usbmuxd src/usb.c), which undoes the CarPlay mode request. Mode 4 is CarPlay's "USB Ethernet + CDC-NCM";
-   usbmuxd then also picks its highest configuration, the CarPlay one. */
-static void usbmuxd_carplay_mode(void) {
+/* Ubuntu/Debian ship usbmuxd 1.1.1, which forces every iPhone into configuration 4 and so drops CarPlay's
+   configuration 6 and its NCM link (it has no USBMUXD_DEFAULT_DEVICE_MODE either). tools/usbmuxd_carplay.c
+   makes it keep the selected configuration; it goes in as a runtime systemd drop-in (/run, gone after a
+   reboot), and usbmuxd is restarted once configuration 6 is selected. */
+#define USBMUXD_DROPIN "/run/systemd/system/usbmuxd.service.d"
+
+static void usbmuxd_shim(void) {
     static int done;
     if (done++) return;
-    const char *v = getenv("USBMUXD_DEFAULT_DEVICE_MODE");
-    if (v && !strcmp(v, "4")) return;
-    LOG("usb: restarting usbmuxd in CarPlay mode (USBMUXD_DEFAULT_DEVICE_MODE=4)");
-    if (system("systemctl set-environment USBMUXD_DEFAULT_DEVICE_MODE=4 >/dev/null 2>&1 && "
-               "systemctl restart usbmuxd >/dev/null 2>&1") != 0 &&
-        system("killall usbmuxd >/dev/null 2>&1; sleep 1; USBMUXD_DEFAULT_DEVICE_MODE=4 usbmuxd >/dev/null 2>&1") != 0)
-        LOG("usb: could not restart usbmuxd; it may switch the iPhone out of CarPlay mode");
+    char dir[PATH_MAX], so[PATH_MAX + 32];
+    long r = readlink("/proc/self/exe", dir, sizeof dir - 1);
+    if (r <= 0) return;
+    dir[r] = 0;
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = 0;
+    snprintf(so, sizeof so, "%s/usbmuxd_carplay.so", dir);
+    if (access(so, R_OK)) { LOG("usb: %s missing (make diplay builds it)", so); return; }
+    if (mkdir(USBMUXD_DROPIN, 0755) && errno != EEXIST) { LOG("usb: no systemd here; usbmuxd may undo CarPlay mode"); return; }
+    FILE *f = fopen(USBMUXD_DROPIN "/diplay-carplay.conf", "w");
+    if (!f) { LOG("usb: cannot write the usbmuxd drop-in (run as root)"); return; }
+    fprintf(f, "[Service]\nEnvironment=\"LD_PRELOAD=%s\"\n", so);
+    fclose(f);
+    if (system("systemctl daemon-reload >/dev/null 2>&1")) LOG("usb: systemctl daemon-reload failed");
+}
+
+static void usbmuxd_restart(void) {
+    LOG("usb: restarting usbmuxd on the CarPlay configuration");
+    if (system("systemctl restart usbmuxd >/dev/null 2>&1")) LOG("usb: could not restart usbmuxd");
+    sleep(2);
 }
 
 int usb_select_carplay(void) {
     char dev[256];
-    usbmuxd_carplay_mode();
+    usbmuxd_shim();
     if (wait_apple(dev, sizeof dev, 30)) { LOG("usb: no iPhone on USB"); return -1; }
-    /* usbmuxd in mode 4 sends the CarPlay mode request and selects the configuration itself; doing it in
-       parallel races it (udev resets the configuration on every re-enumeration), so first just wait for it. */
-    for (int t = 0; t < 20; t++) {
-        bytes d = {0};
-        int full = 0, cfg = find_apple(dev, sizeof dev) || read_descriptors(dev, &d) ? -1 : usb_carplay_config(d.b, d.n, &full);
-        bytes_free(&d);
-        if (cfg >= 0 && full && current_config(dev) == cfg) {
-            LOG("usb: %s in CarPlay configuration %d", dev, cfg);
-            sleep(2); /* let usbmuxd finish claiming the multiplexor */
-            return 0;
-        }
-        sleep(1);
-    }
-    LOG("usb: usbmuxd did not switch the iPhone to CarPlay mode; doing it directly");
-    if (wait_apple(dev, sizeof dev, 10)) { LOG("usb: no iPhone on USB"); return -1; }
     for (int requested = 0;; requested = 1) {
         bytes d = {0};
         int full = 0, cfg = read_descriptors(dev, &d) ? -1 : usb_carplay_config(d.b, d.n, &full);
@@ -173,7 +176,9 @@ int usb_select_carplay(void) {
            so that configuration is only a fallback once the mode request was tried. */
         if (cfg >= 0 && (full || requested)) {
             LOG("usb: %s CarPlay configuration %d%s", dev, cfg, full ? "" : " (without Apple Ethernet)");
-            return set_config(dev, cfg);
+            if (set_config(dev, cfg)) return -1;
+            usbmuxd_restart(); /* it lost the iPhone when the configuration changed under it */
+            return 0;
         }
         if (requested) { LOG("usb: the iPhone offers no CarPlay configuration"); return -1; }
         if (request_carplay_mode(dev)) {

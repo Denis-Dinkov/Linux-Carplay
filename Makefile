@@ -21,6 +21,11 @@ all: diplay replay fake_iphone test_pacer test_proto
 
 diplay: src/main.c src/airplay.c src/mdns.c src/touch.c src/video.c src/audio.c src/pacer.c src/usb.c $(PROTO) $(IAP2) $(BT_SRC)
 	$(CC) $(CFLAGS) $^ -o $@ $(MEDIA) $(SSL) $(BT_FLAGS) $(IMD_FLAGS) -lpthread -lm
+	$(MAKE) usbmuxd_carplay.so
+
+# Loaded into usbmuxd 1.1.1 by diplay -u so that it keeps CarPlay's USB configuration (see the file).
+usbmuxd_carplay.so: tools/usbmuxd_carplay.c
+	$(CC) $(CFLAGS) -shared -fPIC $< -o $@ -ldl
 
 replay: src/pacer.c src/video.c src/audio.c tools/replay.c
 	$(CC) $(CFLAGS) $^ -o $@ $(MEDIA) -lpthread -lm
@@ -39,6 +44,6 @@ test: test_pacer test_proto
 	./test_proto
 
 clean:
-	rm -f diplay replay fake_iphone test_pacer test_proto
+	rm -f diplay usbmuxd_carplay.so replay fake_iphone test_pacer test_proto
 
 .PHONY: all test clean
