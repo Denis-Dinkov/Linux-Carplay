@@ -2,6 +2,7 @@
 #include "iap2.h"
 #include "pairing.h"
 #include "tlv8.h"
+#include "usb.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -113,6 +114,27 @@ int main(void) {
     uint8_t hdr[9] = {0xff, 0x5a, 0, 9, 0x40, 1, 2, 10, 0};
     hdr[8] = iap2_checksum(hdr, 8);
     assert(iap2_checksum(hdr, 9) == 0);
+
+    { /* USB descriptors: device, then configurations 4 (mux + Apple Ethernet), 5 (mux + NCM, iOS 17+ outside
+         CarPlay mode) and 6 (CarPlay mode: mux + NCM + Apple Ethernet) */
+#define CFG(v) 9, 2, 0, 0, 1, v, 0, 0x80, 250
+#define IFC(c, s, p) 9, 4, 0, 0, 2, c, s, p, 0
+        static const uint8_t d[] = {18, 1, [17] = 0,
+                                    CFG(4), IFC(0xff, 0xfe, 2), IFC(0xff, 0xfd, 1),
+                                    CFG(5), IFC(0xff, 0xfe, 2), IFC(2, 0x0d, 0), 7, 5, 0x81, 3, 16, 0, 9,
+                                    CFG(6), IFC(0xff, 0xfe, 2), IFC(2, 0x0d, 0), IFC(0xff, 0xfd, 1)};
+        int full = -1;
+        assert(usb_carplay_config(d, sizeof d, &full) == 6 && full == 1);
+        size_t without6 = sizeof d - 9 * 4;
+        assert(usb_carplay_config(d, without6, &full) == 5 && full == 0);
+        assert(usb_carplay_config(d, 18 + 27, &full) == -1);
+        uint8_t broken[sizeof d];
+        memcpy(broken, d, sizeof d);
+        broken[18 + 27] = 0; /* zero bLength must stop the walk, not loop */
+        assert(usb_carplay_config(broken, sizeof broken, &full) == -1);
+#undef CFG
+#undef IFC
+    }
 
     puts("test_proto: ok");
     return 0;

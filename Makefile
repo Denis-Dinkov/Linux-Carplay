@@ -12,8 +12,7 @@ BT_SRC = src/bt.c
 BT_FLAGS = -DHAVE_BT $(shell pkg-config --cflags --libs bluez)
 endif
 
-# Wired USB trigger via libimobiledevice (lockdown CarKit). Build IMD=1 where the iPhone needs the nudge;
-# without it, wired still runs once the iPhone exposes its NCM interface on its own.
+# Wired USB CarPlay needs libimobiledevice (Lockdown + com.apple.carkit.service over usbmuxd): build IMD=1.
 ifeq ($(IMD),1)
 IMD_FLAGS = -DHAVE_IMOBILEDEVICE $(shell pkg-config --cflags --libs libimobiledevice-1.0)
 endif
@@ -32,7 +31,7 @@ fake_iphone: tools/fake_iphone.c $(PROTO) $(IAP2)
 test_pacer: src/pacer.c tests/test_pacer.c
 	$(CC) $(CFLAGS) $^ -o $@
 
-test_proto: tests/test_proto.c $(PROTO) $(IAP2)
+test_proto: tests/test_proto.c src/usb.c $(PROTO) $(IAP2)
 	$(CC) $(CFLAGS) $^ -o $@ $(SSL)
 
 test: test_pacer test_proto

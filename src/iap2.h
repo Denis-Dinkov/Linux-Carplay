@@ -15,9 +15,10 @@ typedef struct {
     const char *name, *model, *manufacturer, *serial, *firmware, *hardware;
     uint8_t bt_mac[6]; /* this head unit's Bluetooth address */
     /* the Wi-Fi network the iPhone joins, and where it finds AirPlay */
-    const char *ssid, *passphrase, *ip;
+    const char *ssid, *passphrase, *ip; /* wired: ip is the NCM interface's IPv6 link-local address */
     int channel, security; /* security: 0 none, 2 WPA/WPA2, 3 WPA3 transition, 4 WPA3 */
-    int wired;             /* USB: the NCM link is already up, so skip the Wi-Fi join / wireless transport */
+    int wired;             /* USB: iAP2 runs in com.apple.carkit.service, AirPlay over the NCM link */
+    int charge_ma;         /* wired: charging current offered to the iPhone (PowerSourceUpdate) */
     int airplay_port;
     const char *device_id, *public_key_hex, *source_version;
     mfi *mfi;

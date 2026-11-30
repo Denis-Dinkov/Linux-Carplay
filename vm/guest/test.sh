@@ -6,6 +6,7 @@ set -eu
 cd /src
 ls /dev/fb* /dev/snd/* /dev/input/* 2>&1 | tr "\n" " "; echo
 make clean all
+rm -f diplay && make diplay IMD=1 # the wired build (libimobiledevice); the wireless session below runs on it too
 ./test_pacer
 ./test_proto
 FPS=${FPS:-20}

@@ -29,9 +29,8 @@ static void usage(void) {
             "  -B AA:BB:CC:DD:EE:FF     the paired iPhone's Bluetooth address\n"
             "  -L AA:BB:CC:DD:EE:FF     this head unit's Bluetooth address (default: hci0)\n"
             "  -I port                  test only: accept the iAP2 bootstrap over TCP instead of Bluetooth\n"
-            "wired USB CarPlay (plug the iPhone in; no -S/-K/-B needed):\n"
-            "  -u                       trigger CarPlay and run over the iPhone's USB NCM interface (auto-detected)\n"
-            "  -u -w usb0               same, but use the named interface instead of auto-detecting\n");
+            "wired USB CarPlay (plug the iPhone in; no -S/-K/-B needed; root, make IMD=1):\n"
+            "  -u                       switch the iPhone to CarPlay mode, iAP2 over USB, AirPlay over its NCM link\n");
 }
 
 static int parse_mac(const char *s, uint8_t mac[6]) {
@@ -68,6 +67,61 @@ static void *iap2_tcp_main(void *arg) {
         if (fd < 0) continue;
         iap2_run(cfg, "tcp", 0, 0, iap2_fd_read, iap2_fd_write, &fd);
         close(fd);
+    }
+    return NULL;
+}
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <linux/kd.h>
+#include <linux/vt.h>
+
+/* The picture goes to /dev/fb0, which a desktop (X/Wayland) covers. Switching to a free text console
+   makes the desktop let go of the screen; the previous console comes back on exit. */
+static int vt_ctl = -1, vt_tty = -1, vt_prev = -1;
+
+static void vt_restore(void) {
+    if (vt_tty >= 0) ioctl(vt_tty, KDSETMODE, KD_TEXT);
+    if (vt_ctl >= 0 && vt_prev > 0) ioctl(vt_ctl, VT_ACTIVATE, vt_prev);
+}
+
+static void vt_signal(int sig) {
+    (void)sig;
+    vt_restore();
+    _exit(0);
+}
+
+static void vt_take(void) {
+    struct vt_stat st;
+    int n = 0;
+    char path[32];
+    if ((vt_ctl = open("/dev/tty0", O_RDWR)) < 0) return; /* no consoles (or not root): draw where we are */
+    if (ioctl(vt_ctl, VT_GETSTATE, &st) || ioctl(vt_ctl, VT_OPENQRY, &n) || n <= 0) return;
+    snprintf(path, sizeof path, "/dev/tty%d", n);
+    if ((vt_tty = open(path, O_RDWR)) < 0) return;
+    vt_prev = st.v_active;
+    ioctl(vt_ctl, VT_ACTIVATE, n);
+    ioctl(vt_ctl, VT_WAITACTIVE, n);
+    ioctl(vt_tty, KDSETMODE, KD_GRAPHICS); /* no text console or cursor drawn over the video */
+    atexit(vt_restore);
+    signal(SIGINT, vt_signal);
+    signal(SIGTERM, vt_signal);
+    signal(SIGHUP, vt_signal);
+    LOG("screen: switched to console %d (back to %d on exit; Ctrl+Alt+F%d returns early)", n, vt_prev, vt_prev);
+}
+#else
+static void vt_take(void) {}
+#endif
+
+/* Wired control channel: one iAP2 session per plug-in, again after the iPhone comes back. */
+static void *usb_main(void *arg) {
+    for (;;) {
+        usb_run_iap2(arg);
+        LOG("usb: iAP2 ended; waiting for the iPhone again");
+        sleep(2);
+        /* shortcut: assumes the NCM link-local address survives a replug (it is MAC-derived on most systems);
+           re-run usb_wait_ncm here if a reconnect never brings AirPlay back. */
+        while (usb_select_carplay()) sleep(2);
     }
     return NULL;
 }
@@ -112,23 +166,31 @@ int main(int argc, char **argv) {
     if (mfi_spec && !(cfg.mfi = mfi_open(mfi_spec))) return 1;
     if (!cfg.mfi) LOG("warning: no MFi source (-m); the iPhone will refuse CarPlay");
 
-    static char bt_text[18], pk_hex[65], ip_text[INET_ADDRSTRLEN], usb_if[IFNAMSIZ];
+    static char bt_text[18], pk_hex[65], ip_text[INET6_ADDRSTRLEN];
     snprintf(bt_text, sizeof bt_text, "%s", cfg.device_id);
+    for (int i = 0; i < 32; i++) sprintf(pk_hex + 2 * i, "%02x", cfg.id.pub[i]);
+    iap.name = cfg.name, iap.model = cfg.model, iap.manufacturer = cfg.manufacturer;
+    iap.serial = cfg.device_id, iap.ip = ip_text, iap.airplay_port = port;
+    iap.device_id = cfg.device_id, iap.public_key_hex = pk_hex, iap.source_version = cfg.source_version;
+    iap.mfi = cfg.mfi;
     if (iap.wired) {
-        /* Wired: trigger CarPlay, then run the same engine over the iPhone's NCM interface (usb0). */
-        struct in_addr a;
-        usb_trigger();
-        if (!iface) {
-            if (usb_wait_iface(usb_if, sizeof usb_if, &a, 30)) return 1;
-            iface = usb_if;
-        }
-    }
-    if (iface) {
+        /* Wired: CarPlay configuration, NCM link (IPv6 link-local), iAP2 inside com.apple.carkit.service.
+           AirPlay itself stays the wireless engine; the iPhone connects to ip_text over NCM. */
+        static char ncm_if[IFNAMSIZ];
+        uint8_t mac[6] = {0};
+        if (usb_select_carplay() || usb_wait_ncm(ncm_if, sizeof ncm_if, ip_text, sizeof ip_text, mac, 30)) return 1;
+        snprintf(cfg.device_id, sizeof cfg.device_id, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3],
+                 mac[4], mac[5]);
+        iap.charge_ma = 2400; /* DiPlay's default offer */
+        pthread_t th;
+        pthread_create(&th, NULL, usb_main, &iap);
+        pthread_detach(th);
+    } else if (iface) {
         /* Wireless: the receiver is known by its hotspot interface (DiPlay uses the hotspot BSSID). */
         struct in_addr addr;
         uint8_t mac[6];
         if (iface_info(iface, &addr, mac)) { LOG("%s has no IPv4 address: start the hotspot first", iface); return 1; }
-        if (!iap.wired && (!iap.ssid || !iap.passphrase)) { LOG("wireless needs -S ssid and -K passphrase"); return 1; }
+        if (!iap.ssid || !iap.passphrase) { LOG("wireless needs -S ssid and -K passphrase"); return 1; }
         snprintf(cfg.device_id, sizeof cfg.device_id, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3],
                  mac[4], mac[5]);
         inet_ntop(AF_INET, &addr, ip_text, sizeof ip_text);
@@ -138,11 +200,6 @@ int main(int argc, char **argv) {
 #endif
         snprintf(bt_text, sizeof bt_text, "%02X:%02X:%02X:%02X:%02X:%02X", iap.bt_mac[0], iap.bt_mac[1], iap.bt_mac[2],
                  iap.bt_mac[3], iap.bt_mac[4], iap.bt_mac[5]);
-        for (int i = 0; i < 32; i++) sprintf(pk_hex + 2 * i, "%02x", cfg.id.pub[i]);
-        iap.name = cfg.name, iap.model = cfg.model, iap.manufacturer = cfg.manufacturer;
-        iap.serial = cfg.device_id, iap.ip = ip_text, iap.airplay_port = port;
-        iap.device_id = cfg.device_id, iap.public_key_hex = pk_hex, iap.source_version = cfg.source_version;
-        iap.mfi = cfg.mfi;
         cfg.iap2 = &iap;
         mdns_config m = {cfg.name, cfg.device_id, cfg.model, cfg.source_version, cfg.id.id, pk_hex, 0x615653aee2ULL, port, addr};
         mdns_start(&m);
@@ -164,6 +221,7 @@ int main(int argc, char **argv) {
         if (!phone && !iap_port) LOG("warning: no iPhone Bluetooth address (-B); waiting for one to find us");
     }
     cfg.bt_mac = bt_text;
+    vt_take();
     if (touch) touch_start(touch);
     return airplay_serve(&cfg, port) ? 1 : 0;
 }

@@ -24,7 +24,7 @@ Bonroad 7" Linux медия (платка SY-9010-V2.2, Audi A4 B7). Код на
 | Bluetooth RFCOMM към iPhone (BlueZ) | `BluetoothRfcommDuplexStream` | `src/bt.c` | написано, без тест (VM няма Bluetooth) |
 | Bonjour: обявяване `_airplay._tcp`, намиране на iPhone, `/ctrl-int/1/connect` | `CarPlayBonjour` | `src/mdns.c` | обявяването работи; намирането не е тествано |
 | Wi-Fi точка за достъп (AIC8800DL) | `WirelessHotspotManager` | `scripts/hotspot.sh` | скрипт с hostapd, без тест |
-| Кабел USB (NCM) | `transport/` | `src/usb.c` | готово, без тест с iPhone (тригерът иска истинско устройство) |
+| Кабел USB: CarPlay режим, iAP2 в `com.apple.carkit.service`, AirPlay по NCM (IPv6) | `IphoneUsbHost`, `LockdownCarKitClient`, `Iap2WiredControlClient` | `src/usb.c`, `src/iap2.c` | написано, в процес на тест с iPhone |
 
 ## Програмата
 
@@ -49,18 +49,26 @@ iPhone влиза в мрежата и отваря AirPlay; iAP2 продълж
 Кабел (iPhone на USB):
 
 ```sh
-make IMD=1           # с тригера през libimobiledevice
-./diplay -m local:mfi -t /dev/input/event0 -u
+make diplay IMD=1    # нужни: libimobiledevice, usbmuxd
+sudo ./diplay -m local:mfi -t /dev/input/event0 -u
 ```
 
-На Linux ядрото (`cdc_ncm`) и usbmuxd вършат USB мултиплексирането, което DiPlay прави сам на Android, затова
-кабелната връзка преизползва целия безжичен двигател: `-u` подканва iPhone към CarPlay (lockdown CarKit през
-libimobiledevice), той вдига USB мрежов интерфейс (`usb0`, NCM) с реален IP, а mDNS + AirPlay + iAP2 тунелът
-работят по него точно както по Wi-Fi — без hotspot, SSID или Bluetooth. Без `IMD=1` все пак тръгва, ако iPhone
-сам покаже NCM. `make` строи и без libimobiledevice; само `-u` без тригер чака интерфейса.
+Както в DiPlay, на три стъпки:
 
-Непроверено на истински iPhone: точното име на CarKit услугата (`src/usb.c`) и дали iPhone иска USB-транспорт в
-идентификацията. Ако `usb0` не се вдигне, това са двете места за проверка на устройството.
+1. **CarPlay режим.** iPhone първоначално предлага само снимки, звук, usbmux и hotspot. diplay му праща
+   vendor заявка `0x52`. iPhone се свързва наново с допълнителна конфигурация: usbmux + CDC NCM + Apple
+   Ethernet. Тя се избира през sysfs (`bConfigurationValue`).
+2. **NCM мрежа.** Ядрото (`cdc_ncm`) я прави мрежов интерфейс. diplay го вдига; CarPlay върви по IPv6
+   link-local (`fe80::…`), без DHCP и IPv4. Интерфейсът на Personal Hotspot (`ipheth`) не е този.
+3. **iAP2 вътре в `com.apple.carkit.service`** (Lockdown през usbmuxd): идентификация с USB транспорт,
+   MFi, захранване, абонаменти. На `CarPlayAvailability` diplay отговаря с `CarPlayStartSession` с адреса си
+   и порта на AirPlay. iPhone отваря AirPlay към него по NCM. От там нататък е същият двигател като безжичния,
+   без mDNS и без iAP2 тунел.
+
+Трябва root (USB заявката, sysfs, вдигане на интерфейса). Всичко останало е в програмата: ако iPhone не е
+сдвоен, показва запитването „Trust“ и чака до 2 минути; казва на NetworkManager да не пипа CarPlay интерфейса;
+превключва на свободна текстова конзола, за да не я покрива десктопът, и при изход връща предишната.
+Пуска се направо от терминал в десктопа; Ctrl+Alt+F2 (или F1) връща към десктопа.
 
 ## Тестова виртуална машина
 

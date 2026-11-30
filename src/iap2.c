@@ -412,10 +412,10 @@ static void u16_list(ctl *c, bytes *b, int pid, const int *ids, size_t n, const 
 
 static void send_identification(ctl *c) {
     const iap2_config *cfg = c->cfg;
-    /* What the accessory sends / receives (DiPlay's wireless lists; no PowerSourceUpdate over wireless). */
+    /* What the accessory sends / receives (DiPlay's lists: PowerSourceUpdate only over USB, Wi-Fi config only wireless). */
     static const int sent[] = {0xaa01, 0xaa03, 0x5000, 0x5002, 0x5200, 0x5203, 0xae00, 0xae02, 0x4157, 0x4159,
                                0x4154, 0x4156, 0x4301};
-    static const int sent_wireless[] = {0x5703};
+    static const int sent_wireless[] = {0x5703}, sent_wired[] = {0xae03};
     static const int received[] = {0xaa00, 0xaa02, 0xaa04, 0xaa05, 0xea00, 0xea01, 0x5001, 0x5201, 0x5202, 0x5204,
                                    0xae01, 0x4158, 0x4155, 0x4300};
     static const int received_wireless[] = {0x4e0d, 0x4e0e, 0x5702};
@@ -426,10 +426,9 @@ static void send_identification(ctl *c) {
     p_str(&b, 3, cfg->serial);
     p_str(&b, 4, cfg->firmware);
     p_str(&b, 5, cfg->hardware);
-    size_t nsw = cfg->wired ? 0 : 1, nrw = cfg->wired ? 0 : 3; /* wired: no Wi-Fi config / wireless-transport messages */
-    u16_list(c, &b, 6, sent, sizeof sent / sizeof *sent, sent_wireless, nsw);
-    u16_list(c, &b, 7, received, sizeof received / sizeof *received, received_wireless, nrw);
-    p_u8(&b, 8, 0);   /* power: none over wireless */
+    u16_list(c, &b, 6, sent, sizeof sent / sizeof *sent, cfg->wired ? sent_wired : sent_wireless, 1);
+    u16_list(c, &b, 7, received, sizeof received / sizeof *received, received_wireless, cfg->wired ? 0 : 3);
+    p_u8(&b, 8, cfg->wired ? 2 : 0); /* power: the USB port charges the iPhone; none over wireless */
     p_u16(&b, 9, 20); /* max current draw */
     size_t g = p_begin(&b, 10); /* external accessory protocol */
     p_u8(&b, 0, 1);
@@ -438,15 +437,23 @@ static void send_identification(ctl *c) {
     p_end(&b, g);
     p_str(&b, 12, "en");
     p_put(&b, 13, "en", 3);
-    g = p_begin(&b, 17); /* Bluetooth transport component */
-    p_u16(&b, 0, 0);
-    p_str(&b, 1, "blue");
-    p_void(&b, 2);
-    p_put(&b, 3, cfg->bt_mac, 6);
-    p_str(&b, 4, "blue");
-    p_void(&b, 5);
-    p_end(&b, g);
-    if (!cfg->wired) { /* over USB the NCM link is already up: no Wi-Fi network to advertise or join */
+    if (cfg->wired) {
+        g = p_begin(&b, 16); /* USB host transport component */
+        p_u16(&b, 0, 0);
+        p_str(&b, 1, "USBHostTransport");
+        p_void(&b, 2);
+        p_u8(&b, 3, 3); /* shortcut: CarPlay USB interface number fixed at 3 as in DiPlay; read it from the descriptors if an iPhone refuses */
+        p_void(&b, 4);
+        p_end(&b, g);
+    } else {
+        g = p_begin(&b, 17); /* Bluetooth transport component */
+        p_u16(&b, 0, 0);
+        p_str(&b, 1, "blue");
+        p_void(&b, 2);
+        p_put(&b, 3, cfg->bt_mac, 6);
+        p_str(&b, 4, "blue");
+        p_void(&b, 5);
+        p_end(&b, g);
         g = p_begin(&b, 24); /* wireless CarPlay transport component */
         p_u16(&b, 0, 1);
         p_str(&b, 1, cfg->ssid);
@@ -483,26 +490,38 @@ static void send_wifi(ctl *c) {
 }
 
 static void send_start_session(ctl *c) {
-    if (c->cfg->wired) return; /* AirPlay is already reachable over the NCM link */
     bytes b = {0};
-    size_t g = p_begin(&b, 1);
-    p_str(&b, 0, c->cfg->ssid);
-    p_str(&b, 1, c->cfg->passphrase);
-    p_u8(&b, 2, c->cfg->channel);
-    p_str(&b, 3, c->cfg->ip);
-    p_u8(&b, 4, c->cfg->security);
-    p_end(&b, g);
+    size_t g;
+    if (c->cfg->wired) { /* where the iPhone opens AirPlay: our link-local address on the NCM link */
+        g = p_begin(&b, 0);
+        p_str(&b, 0, c->cfg->ip);
+        p_end(&b, g);
+    } else {
+        g = p_begin(&b, 1);
+        p_str(&b, 0, c->cfg->ssid);
+        p_str(&b, 1, c->cfg->passphrase);
+        p_u8(&b, 2, c->cfg->channel);
+        p_str(&b, 3, c->cfg->ip);
+        p_u8(&b, 4, c->cfg->security);
+        p_end(&b, g);
+    }
     p_u32(&b, 2, (uint32_t)c->cfg->airplay_port);
     p_str(&b, 3, c->cfg->device_id);
     p_str(&b, 4, c->cfg->public_key_hex);
     p_str(&b, 5, c->cfg->source_version);
     send_csm(c, 0x4301, &b);
     bytes_free(&b);
-    LOG("iap2 %s: CarPlay start session sent (AirPlay at %s:%d)", c->label, c->cfg->ip, c->cfg->airplay_port);
+    LOG("iap2 %s: CarPlay start session sent (AirPlay at %s port %d)", c->label, c->cfg->ip, c->cfg->airplay_port);
 }
 
 static void send_subscriptions(ctl *c) {
     bytes b = {0};
+    if (c->cfg->wired) { /* PowerSourceUpdate: available current, charge while powered */
+        p_u16(&b, 0, c->cfg->charge_ma);
+        p_u8(&b, 1, 1);
+        send_csm(c, 0xae03, &b);
+        b.n = 0;
+    }
     size_t g = p_begin(&b, 0); /* now playing: media item attributes */
     static const int item[] = {1, 4, 6, 12, 26}, player[] = {0, 1, 7};
     for (size_t i = 0; i < 5; i++) p_void(&b, item[i]);
@@ -592,6 +611,7 @@ static int handle_csm(ctl *c, int id, const uint8_t *body, size_t n) {
         if (c->transport_seen ? c->wifi_post++ < 2 : c->wifi_pre++ < 5) send_wifi(c);
         break;
     case 0x4300:
+        LOG("iap2 %s: CarPlay availability received", c->label);
         if (c->starts++ < 3) send_start_session(c);
         break;
     case 0x4e0d:
