@@ -8,12 +8,14 @@
 #   vm/run.sh build    1 GB RAM for the first boot (package install) and compiling
 #   vm/run.sh test     device profile, headless: builds, runs the replay test, powers off
 #   vm/run.sh demo     device profile with the window: runs the same test on screen, stays up
+#   vm/run.sh soak [N] device profile, headless: N-minute soak (default 30) and reconnects; see soak.csv
 set -eu
 cd "$(dirname "$0")"
 [ -f disk.img ] || { echo "run vm/make-disk.sh first"; exit 1; }
 MEM=128 EXTRA="" DISPLAY_OPT="-display cocoa" AUDIO=coreaudio
 [ "${1:-}" = build ] && MEM=1024
 [ "${1:-}" = test ] && EXTRA=" diplay.autotest" DISPLAY_OPT="-display none" AUDIO=none
+[ "${1:-}" = soak ] && EXTRA=" diplay.soak diplay.minutes=${2:-30} diplay.only=${3:-all}" DISPLAY_OPT="-display none" AUDIO=none
 [ "${1:-}" = demo ] && EXTRA=" diplay.autotest diplay.keep" # window + the test, stays up afterwards
 
 exec qemu-system-arm \

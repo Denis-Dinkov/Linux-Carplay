@@ -9,6 +9,7 @@
 #include <bluetooth/rfcomm.h>
 #include <bluetooth/sdp.h>
 #include <bluetooth/sdp_lib.h>
+#include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -54,12 +55,58 @@ static int iap2_channel(const char *phone) {
     return channel > 0 ? channel : -1;
 }
 
-typedef struct { const iap2_config *cfg; char phone[18]; } bt_job;
+static void f_save(const char *path, const char *mac) {
+    FILE *f = fopen(path, "w");
+    if (f) { fprintf(f, "%s\n", mac); fclose(f); }
+}
+
+typedef struct { const iap2_config *cfg; char phone[18], saved[256]; } bt_job;
+
+static int is_mac(const char *s) {
+    unsigned v[6];
+    return strlen(s) == 17 && sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6;
+}
+
+/* The paired iPhone: the last one used (state file), else the first device BlueZ has paired
+   (/var/lib/bluetooth/<adapter>/<device>/) that offers the iAP2 service. Fills phone, returns its channel. */
+static int find_iphone(bt_job *j) {
+    FILE *f = fopen(j->saved, "r");
+    if (f) {
+        char mac[32] = "";
+        if (fgets(mac, sizeof mac, f)) mac[strcspn(mac, "\n")] = 0;
+        fclose(f);
+        int ch = is_mac(mac) ? iap2_channel(mac) : -1;
+        if (ch > 0) { snprintf(j->phone, sizeof j->phone, "%s", mac); return ch; }
+    }
+    DIR *top = opendir("/var/lib/bluetooth");
+    if (!top) return -1;
+    struct dirent *a, *d;
+    int ch = -1;
+    while (ch < 0 && (a = readdir(top))) {
+        if (!is_mac(a->d_name)) continue;
+        char path[300];
+        snprintf(path, sizeof path, "/var/lib/bluetooth/%s", a->d_name);
+        DIR *dev = opendir(path);
+        while (dev && ch < 0 && (d = readdir(dev))) {
+            if (!is_mac(d->d_name)) continue;
+            if ((ch = iap2_channel(d->d_name)) > 0) snprintf(j->phone, sizeof j->phone, "%s", d->d_name);
+        }
+        if (dev) closedir(dev);
+    }
+    closedir(top);
+    return ch;
+}
 
 static void *bt_main(void *arg) {
     bt_job *j = arg;
+    int automatic = !j->phone[0];
     for (;;) {
-        int channel = iap2_channel(j->phone);
+        int channel = automatic ? find_iphone(j) : iap2_channel(j->phone);
+        if (channel < 0 && automatic) {
+            LOG("bt: no paired iPhone in range: pair it in Bluetooth settings, keep Bluetooth on");
+            sleep(5);
+            continue;
+        }
         if (channel < 0) {
             LOG("bt: iPhone %s has no iAP2 service in range (paired, Bluetooth on?)", j->phone);
             sleep(5);
@@ -75,6 +122,7 @@ static void *bt_main(void *arg) {
             continue;
         }
         LOG("bt: RFCOMM connected to %s channel %d", j->phone, channel);
+        if (j->saved[0]) f_save(j->saved, j->phone); /* reconnect to this phone first next time */
         /* Over Bluetooth the iPhone starts synchronisation and acknowledgements stay on. */
         iap2_run(j->cfg, "bluetooth", 0, 0, iap2_fd_read, iap2_fd_write, &fd);
         close(fd);
@@ -83,11 +131,12 @@ static void *bt_main(void *arg) {
     return NULL;
 }
 
-int bt_start(const iap2_config *cfg, const char *phone_mac) {
+int bt_start(const iap2_config *cfg, const char *phone_mac, const char *state_dir) {
     bt_job *j = calloc(1, sizeof *j);
     if (!j) return -1;
     j->cfg = cfg;
-    snprintf(j->phone, sizeof j->phone, "%s", phone_mac);
+    if (phone_mac) snprintf(j->phone, sizeof j->phone, "%s", phone_mac);
+    if (state_dir) snprintf(j->saved, sizeof j->saved, "%s/iphone", state_dir);
     pthread_t th;
     if (pthread_create(&th, NULL, bt_main, j)) { free(j); return -1; }
     pthread_detach(th);

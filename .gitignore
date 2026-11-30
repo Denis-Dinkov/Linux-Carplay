@@ -10,3 +10,6 @@
 # VM working files
 vm/cache/
 vm/disk.img
+
+/soak.csv
+/diplay.log

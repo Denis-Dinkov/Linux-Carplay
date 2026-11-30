@@ -1,5 +1,14 @@
 CFLAGS ?= -O2 -Wall -Wextra
-CFLAGS += -D_GNU_SOURCE -Isrc
+override CFLAGS += -D_GNU_SOURCE -Isrc
+
+# Stability builds: SAN=1 AddressSanitizer + UBSan (glibc, e.g. Ubuntu); SAN=ub UBSan that traps without a
+# runtime library (musl/Alpine, the head unit). Any hit stops the program at the faulty line.
+ifeq ($(SAN),1)
+override CFLAGS += -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined
+endif
+ifeq ($(SAN),ub)
+override CFLAGS += -g -fsanitize=undefined -fsanitize-trap=undefined
+endif
 MEDIA = $(shell pkg-config --cflags --libs libavcodec libavutil libswscale libswresample alsa)
 SSL = $(shell pkg-config --cflags --libs libcrypto)
 PROTO = src/bplist.c src/tlv8.c src/crypto.c src/pairing.c
@@ -19,13 +28,13 @@ endif
 
 all: diplay replay fake_iphone test_pacer test_proto
 
-diplay: src/main.c src/airplay.c src/mdns.c src/touch.c src/video.c src/audio.c src/pacer.c src/usb.c $(PROTO) $(IAP2) $(BT_SRC)
+diplay: src/main.c src/airplay.c src/mdns.c src/touch.c src/video.c src/audio.c src/pacer.c src/usb.c src/wifi.c $(PROTO) $(IAP2) $(BT_SRC)
 	$(CC) $(CFLAGS) $^ -o $@ $(MEDIA) $(SSL) $(BT_FLAGS) $(IMD_FLAGS) -lpthread -lm
 	$(MAKE) usbmuxd_carplay.so
 
 # Loaded into usbmuxd 1.1.1 by diplay -u so that it keeps CarPlay's USB configuration (see the file).
 usbmuxd_carplay.so: tools/usbmuxd_carplay.c
-	$(CC) $(CFLAGS) -shared -fPIC $< -o $@ -ldl
+	$(CC) $(filter-out -fsanitize% -fno-sanitize%,$(CFLAGS)) -shared -fPIC $< -o $@ -ldl # never sanitized: it runs inside usbmuxd
 
 replay: src/pacer.c src/video.c src/audio.c tools/replay.c
 	$(CC) $(CFLAGS) $^ -o $@ $(MEDIA) -lpthread -lm

@@ -5,6 +5,7 @@
 #include "usb.h"
 #include "util.h"
 #include "video.h"
+#include "wifi.h"
 #ifdef HAVE_BT
 #include "bt.h"
 #endif
@@ -24,10 +25,12 @@ static void usage(void) {
             "  -m i2c:/dev/i2c-1:0x10   MFi coprocessor on I2C\n"
             "  -m local:DIR             DIR/identity.pk8 + DIR/certificate.p7b\n"
             "  -n name -s state_dir -d /dev/fb0 -p alsa_pcm -t /dev/input/eventN -W w -H h -f fps -r (right-hand drive)\n"
-            "wireless CarPlay (the head unit's hotspot must already be up):\n"
+            "wireless CarPlay, automatic (the iPhone paired over Bluetooth, both on the same password-protected Wi-Fi):\n"
+            "  -a                       use the Wi-Fi this machine is on (NetworkManager) and the paired iPhone\n"
+            "wireless CarPlay, manual (the head unit's hotspot must already be up):\n"
             "  -w wlan0                 hotspot interface (its IPv4 and MAC are advertised)\n"
             "  -S ssid -K passphrase -C channel   the hotspot the iPhone joins (WPA2)\n"
-            "  -B AA:BB:CC:DD:EE:FF     the paired iPhone's Bluetooth address\n"
+            "  -B AA:BB:CC:DD:EE:FF     the paired iPhone's Bluetooth address (default: found among paired devices)\n"
             "  -L AA:BB:CC:DD:EE:FF     this head unit's Bluetooth address (default: hci0)\n"
             "  -I port                  test only: accept the iAP2 bootstrap over TCP instead of Bluetooth\n"
             "wired USB CarPlay (plug the iPhone in; no -S/-K/-B needed; root, make IMD=1):\n"
@@ -94,8 +97,8 @@ int main(int argc, char **argv) {
     };
     static iap2_config iap = {.firmware = "1.0", .hardware = "1.0", .security = 2, .channel = 36};
     const char *mfi_spec = NULL, *touch = NULL, *iface = NULL, *phone = NULL, *local_bt = NULL;
-    int port = 7000, iap_port = 0, c;
-    while ((c = getopt(argc, argv, "n:m:s:d:p:t:W:H:f:urP:w:S:K:C:B:L:I:h")) != -1) {
+    int port = 7000, iap_port = 0, same_lan = 0, c;
+    while ((c = getopt(argc, argv, "n:m:s:d:p:t:W:H:f:uarP:w:S:K:C:B:L:I:h")) != -1) {
         switch (c) {
         case 'n': cfg.name = optarg; break;
         case 'm': mfi_spec = optarg; break;
@@ -107,6 +110,7 @@ int main(int argc, char **argv) {
         case 'H': cfg.height = atoi(optarg); break;
         case 'f': cfg.fps = atoi(optarg); break;
         case 'u': cfg.wireless = 0; iap.wired = 1; break;
+        case 'a': same_lan = 1; break;
         case 'r': cfg.right_hand_drive = 1; break;
         case 'P': port = atoi(optarg); break;
         case 'w': iface = optarg; break;
@@ -133,6 +137,12 @@ int main(int argc, char **argv) {
     iap.serial = cfg.device_id, iap.ip = ip_text, iap.airplay_port = port;
     iap.device_id = cfg.device_id, iap.public_key_hex = pk_hex, iap.source_version = cfg.source_version;
     iap.mfi = cfg.mfi;
+    static wifi_network lan;
+    if (same_lan && !iap.wired) { /* "Existing Wi-Fi / Same LAN": take the network this machine is already on */
+        if (wifi_existing(&lan)) return 1;
+        iface = lan.ifname, iap.ssid = lan.ssid, iap.passphrase = lan.passphrase, iap.security = lan.security;
+        if (lan.channel) iap.channel = lan.channel;
+    }
     if (iap.wired) {
         /* Wired: CarPlay configuration, NCM link (IPv6 link-local), iAP2 inside com.apple.carkit.service.
            AirPlay itself stays the wireless engine; the iPhone connects to ip_text over NCM. */
@@ -163,9 +173,9 @@ int main(int argc, char **argv) {
         cfg.iap2 = &iap;
         mdns_config m = {cfg.name, cfg.device_id, cfg.model, cfg.source_version, cfg.id.id, pk_hex, 0x615653aee2ULL, port, addr};
         mdns_start(&m);
-        if (phone) {
+        if (!iap_port) {
 #ifdef HAVE_BT
-            bt_start(&iap, phone);
+            bt_start(&iap, phone, cfg.state_dir); /* phone NULL: the paired iPhone, found automatically */
 #else
             LOG("built without Bluetooth (make BT=1)");
 #endif
@@ -178,7 +188,6 @@ int main(int argc, char **argv) {
             pthread_create(&th, NULL, iap2_tcp_main, args);
             pthread_detach(th);
         }
-        if (!phone && !iap_port) LOG("warning: no iPhone Bluetooth address (-B); waiting for one to find us");
     }
     cfg.bt_mac = bt_text;
     touch_start(touch); /* NULL: the first touchscreen, else the touchpad */
