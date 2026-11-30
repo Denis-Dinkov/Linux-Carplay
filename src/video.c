@@ -213,19 +213,14 @@ static void vt_take(void) {
     fprintf(stderr, "screen: CarPlay on console %d; console %d comes back when it ends\n", n, vt_prev);
 }
 
+void video_release_screen(void) { vt_release(); }
+
 static void *render_main(void *arg) {
     video *v = arg;
-    int64_t last_shown = 0;
     for (;;) {
         pthread_mutex_lock(&v->mu);
-        while (!v->out_n && !v->stop) {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += 1;
-            pthread_cond_timedwait(&v->out_cv, &v->mu, &ts);
-            /* No picture for 3 s (cable pulled, stream stalled): give the screen back to the desktop. */
-            if (!v->out_n && last_shown && mono_ns() - last_shown > 3 * SEC) vt_release();
-        }
+        /* No timeout here: CarPlay sends no frames while its screen is still, so a pause is not an end. */
+        while (!v->out_n && !v->stop) pthread_cond_wait(&v->out_cv, &v->mu);
         if (v->stop) { pthread_mutex_unlock(&v->mu); break; }
         ready r = v->out[v->out_head];
         v->out_head = (v->out_head + 1) % OUT_CAP;
@@ -238,7 +233,6 @@ static void *render_main(void *arg) {
         if (!late) sleep_until(r.target);
         vt_take(); /* only once a picture exists: never a black console waiting for CarPlay */
         blit(v, r.f);
-        last_shown = mono_ns();
         av_frame_free(&r.f);
 
         pthread_mutex_lock(&v->mu);

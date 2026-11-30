@@ -16,6 +16,9 @@ video *video_open(const char *fbdev, int fps, void (*request_keyframe)(void *), 
  * Copies the data; safe to call from the network thread. */
 void video_frame(video *v, const uint8_t *annexb, size_t len, int64_t sender_ns, int64_t arrival_ns);
 void video_close(video *v);
+/* Gives the display back to the console/desktop that was active before CarPlay (e.g. the iPhone was
+ * unplugged while the AirPlay session has not noticed yet); the next frame takes it again. */
+void video_release_screen(void);
 
 
 #endif

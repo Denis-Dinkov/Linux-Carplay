@@ -4,6 +4,7 @@
 #include "touch.h"
 #include "usb.h"
 #include "util.h"
+#include "video.h"
 #ifdef HAVE_BT
 #include "bt.h"
 #endif
@@ -75,6 +76,7 @@ static void *iap2_tcp_main(void *arg) {
 static void *usb_main(void *arg) {
     for (;;) {
         usb_run_iap2(arg);
+        video_release_screen(); /* the iPhone is gone: back to the desktop */
         LOG("usb: iAP2 ended; waiting for the iPhone again");
         sleep(2);
         /* shortcut: assumes the NCM link-local address survives a replug (it is MAC-derived on most systems);
@@ -179,6 +181,6 @@ int main(int argc, char **argv) {
         if (!phone && !iap_port) LOG("warning: no iPhone Bluetooth address (-B); waiting for one to find us");
     }
     cfg.bt_mac = bt_text;
-    if (touch) touch_start(touch);
+    touch_start(touch); /* NULL: the first touchscreen, else the touchpad */
     return airplay_serve(&cfg, port) ? 1 : 0;
 }

@@ -55,8 +55,34 @@ static void *touch_main(void *arg) {
     return NULL;
 }
 
+/* Without -t: the first multitouch device, preferring a real touchscreen (INPUT_PROP_DIRECT) over a
+   touchpad. A touchpad then maps absolutely onto the screen, which is enough to drive CarPlay on a laptop. */
+static int touch_find(char *out, size_t n) {
+    int found = 0;
+    for (int i = 0; i < 32 && found < 2; i++) {
+        char path[32];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        struct input_absinfo a;
+        unsigned char props[INPUT_PROP_CNT / 8 + 1] = {0};
+        if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &a) == 0 && a.maximum > 0) {
+            ioctl(fd, EVIOCGPROP(sizeof props), props);
+            int direct = props[INPUT_PROP_DIRECT / 8] >> (INPUT_PROP_DIRECT % 8) & 1;
+            if (!found || direct) snprintf(out, n, "%s", path), found = 1 + direct;
+        }
+        close(fd);
+    }
+    return found ? 0 : -1;
+}
+
 int touch_start(const char *device) {
     pthread_t th;
+    char found[32];
+    if (!device) {
+        if (touch_find(found, sizeof found)) { LOG("touch: no touchscreen or touchpad found (pass -t)"); return -1; }
+        device = found;
+    }
     char *path = strdup(device);
     if (!path || pthread_create(&th, NULL, touch_main, path)) { free(path); return -1; }
     pthread_detach(th);
