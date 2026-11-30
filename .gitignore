@@ -4,6 +4,7 @@
 /fake_iphone
 /test_pacer
 /test_proto
+/usbmuxd_carplay.so
 *.o
 
 # VM working files
