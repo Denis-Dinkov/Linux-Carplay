@@ -229,6 +229,8 @@ static void ncm_bind(void) {
     DIR *d = opendir(SYS_USB);
     if (!d) return;
     struct dirent *e;
+    char first[256] = ""; /* the iPhone offers two NCM functions; DiPlay uses the first (lowest interface) */
+    int first_n = 1 << 30, bound = 0;
     while ((e = readdir(d))) {
         if (strncmp(e->d_name, prefix, strlen(prefix))) continue;
         if (read_attr(e->d_name, "bInterfaceClass", cls, sizeof cls) ||
@@ -239,14 +241,19 @@ static void ncm_bind(void) {
         const char *drv = "none";
         if (r > 0) { target[r] = 0; drv = strrchr(target, '/') ? strrchr(target, '/') + 1 : target; }
         LOG("usb: interface %s class %s/%s driver %s", e->d_name, cls, sub, drv);
-        if (!strcmp(cls, "02") && !strcmp(sub, "0d") && r <= 0) {
-            FILE *f = fopen("/sys/bus/usb/drivers/cdc_ncm/bind", "w");
-            int ok = f && fprintf(f, "%s\n", e->d_name) > 0;
-            if (f && fclose(f)) ok = 0;
-            LOG("usb: binding cdc_ncm to %s %s", e->d_name, ok ? "done" : "failed");
+        if (!strcmp(cls, "02") && !strcmp(sub, "0d")) {
+            const char *dot = strrchr(e->d_name, '.');
+            int num = dot ? atoi(dot + 1) : 0;
+            if (r > 0) bound = 1;
+            else if (num < first_n) first_n = num, snprintf(first, sizeof first, "%s", e->d_name);
         }
     }
     closedir(d);
+    if (bound || !first[0]) return;
+    FILE *f = fopen("/sys/bus/usb/drivers/cdc_ncm/bind", "w");
+    int ok = f && fprintf(f, "%s\n", first) > 0;
+    if (f && fclose(f)) ok = 0;
+    LOG("usb: binding cdc_ncm to %s %s", first, ok ? "done" : "failed");
 }
 
 int usb_wait_ncm(char *name, size_t name_n, char *ip6, size_t ip6_n, uint8_t mac[6], int timeout_s) {
@@ -263,7 +270,8 @@ int usb_wait_ncm(char *name, size_t name_n, char *ip6, size_t ip6_n, uint8_t mac
                 char cmd[128];
                 snprintf(cmd, sizeof cmd, "nmcli device set %s managed no >/dev/null 2>&1", name);
                 if (system(cmd)) { /* no NetworkManager: nothing to keep away */ }
-                if (bring_up(name, mac)) { LOG("usb: cannot bring %s up (run as root)", name); return -1; }
+                /* udev renames usb0 to enx<mac> right after it appears: on failure look the name up again */
+                if (bring_up(name, mac)) { LOG("usb: %s not ready yet (renamed?), retrying", name); name[0] = 0; }
             }
         }
         struct ifaddrs *list = NULL;
@@ -310,7 +318,7 @@ static int carkit_write(void *ctx, const uint8_t *buf, size_t n) {
 int usb_run_iap2(const iap2_config *cfg) {
     idevice_t dev = NULL;
     for (int t = 0; t < 15 && idevice_new(&dev, NULL) != IDEVICE_E_SUCCESS; t++) sleep(1); /* usbmuxd re-attaches */
-    if (!dev) { LOG("usb: usbmuxd does not see the iPhone (is usbmuxd running?)"); return -1; }
+    if (!dev) { LOG("usb: usbmuxd does not see the iPhone (see: journalctl -u usbmuxd -n 40)"); return -1; }
     lockdownd_client_t cl = NULL;
     service_client_t sc = NULL;
     lockdownd_service_descriptor_t svc = NULL;
