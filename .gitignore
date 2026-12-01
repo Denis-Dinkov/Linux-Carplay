@@ -15,3 +15,7 @@ vm/disk.img
 vm/soak.csv
 /diplay.log
 /soak-logs/
+/build/
+vm/ui-*.png
+vm/ui-*.log
+vm/qmon.sock

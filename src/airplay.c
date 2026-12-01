@@ -1,4 +1,5 @@
 #include "airplay.h"
+#include "ui.h"
 #include "audio.h"
 #include "bplist.h"
 #include "crypto.h"
@@ -930,6 +931,7 @@ static pv *setup_streams(session *s, const pv *streams) {
             s->scr_used = 1;
             pthread_create(&s->scr_th, NULL, screen_main, s);
             LOG("airplay: screen stream on port %d", port);
+            ui_status_running(s->cfg->wireless ? "wireless" : "USB");
             pv_add(result, pv_set(pv_set(pv_dict(), "type", pv_int(type)), "dataPort", pv_int(port)));
         } else if (type == ST_MAIN_AUDIO || type == ST_ALT_AUDIO || type == ST_MAIN_HIGH_AUDIO) {
             pv *r = setup_audio(s, type, st);
@@ -1155,6 +1157,7 @@ static void *session_main(void *arg) {
     session_run(s);
     LOG("airplay: session from %s ended", host);
     session_close(s);
+    ui_status_ready();
     return NULL;
 }
 
@@ -1202,6 +1205,12 @@ int airplay_serve(const ap_config *cfg, int port) {
         pthread_create(&th, &attr, session_main, s);
         pthread_attr_destroy(&attr);
     }
+}
+
+void airplay_disconnect(void) {
+    pthread_mutex_lock(&current_mu);
+    if (current) shutdown(current->fd, SHUT_RDWR);
+    pthread_mutex_unlock(&current_mu);
 }
 
 int airplay_touch(int slot, int down, double x, double y) {

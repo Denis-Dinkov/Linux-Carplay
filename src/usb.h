@@ -21,6 +21,9 @@
  * Apple Ethernet (only CarPlay mode adds it). *full is set to 1 in that case. -1 when none. */
 int usb_carplay_config(const uint8_t *d, size_t n, int *full);
 
+/* 1 when an Apple device is on the USB bus. */
+int usb_present(void);
+
 /* Puts the attached iPhone in its CarPlay configuration (requesting CarPlay mode when needed).
  * Returns 0 on success. */
 int usb_select_carplay(void);

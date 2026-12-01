@@ -1,7 +1,9 @@
 /* diplay: CarPlay receiver for Linux head units (port of DiPlay). */
 #include "airplay.h"
 #include "mdns.h"
+#include "settings.h"
 #include "touch.h"
+#include "ui.h"
 #include "usb.h"
 #include "util.h"
 #include "video.h"
@@ -19,22 +21,26 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifndef DIPLAY_VERSION
+#define DIPLAY_VERSION "dev"
+#endif
+
 static void usage(void) {
     fprintf(stderr,
-            "usage: diplay [options]\n"
+            "usage: diplay [options]       with no options: the DiPlay UI, USB and wireless as set in Settings\n"
             "  -m i2c:/dev/i2c-1:0x10   MFi coprocessor on I2C\n"
             "  -m local:DIR             DIR/identity.pk8 + DIR/certificate.p7b\n"
             "  -n name -s state_dir -d /dev/fb0 -p alsa_pcm -t /dev/input/eventN -W w -H h -f fps -r (right-hand drive)\n"
-            "wireless CarPlay, automatic (the iPhone paired over Bluetooth, both on the same password-protected Wi-Fi):\n"
-            "  -a                       use the Wi-Fi this machine is on (NetworkManager) and the paired iPhone\n"
-            "wireless CarPlay, manual (the head unit's hotspot must already be up):\n"
+            "  -N                       no UI (CarPlay only)\n"
+            "  -u                       USB only (no wireless)\n"
+            "  -a                       wireless on the Wi-Fi this machine is on (the default when Settings say so)\n"
+            "wireless CarPlay on a hotspot that is already up:\n"
             "  -w wlan0                 hotspot interface (its IPv4 and MAC are advertised)\n"
             "  -S ssid -K passphrase -C channel   the hotspot the iPhone joins (WPA2)\n"
             "  -B AA:BB:CC:DD:EE:FF     the paired iPhone's Bluetooth address (default: found among paired devices)\n"
             "  -L AA:BB:CC:DD:EE:FF     this head unit's Bluetooth address (default: hci0)\n"
             "  -I port                  test only: accept the iAP2 bootstrap over TCP instead of Bluetooth\n"
-            "wired USB CarPlay (plug the iPhone in; no -S/-K/-B needed; root, make IMD=1):\n"
-            "  -u                       switch the iPhone to CarPlay mode, iAP2 over USB, AirPlay over its NCM link\n");
+            "  -U page                  test only: open the UI on settings, picker or connecting\n");
 }
 
 static int parse_mac(const char *s, uint8_t mac[6]) {
@@ -75,30 +81,54 @@ static void *iap2_tcp_main(void *arg) {
     return NULL;
 }
 
-/* Wired control channel: one iAP2 session per plug-in, again after the iPhone comes back. */
+static ap_config cfg = {
+    .name = "DiPlay", .model = "SY-9010", .manufacturer = "Bonroad", .source_version = "950.7.1",
+    .width = 1024, .height = 600, .fps = 60, .width_mm = 154, .height_mm = 90, /* 7" panel */
+    .wireless = 1, .fbdev = "/dev/fb0", .pcm = "default", .state_dir = "/var/lib/diplay",
+};
+static iap2_config iap_wifi = {.firmware = "1.0", .hardware = "1.0", .security = 2, .channel = 36};
+static iap2_config iap_usb = {.firmware = "1.0", .hardware = "1.0", .wired = 1, .charge_ma = 2400};
+
+/* Wired CarPlay, always watching: CarPlay configuration, the NCM link (IPv6 link-local), iAP2 inside
+   com.apple.carkit.service; AirPlay itself is the same engine, the iPhone connects to iap_usb.ip over NCM. */
 static void *usb_main(void *arg) {
+    (void)arg;
+    static char ip[INET6_ADDRSTRLEN];
+    iap_usb.ip = ip;
     for (;;) {
-        usb_run_iap2(arg);
-        video_release_screen(); /* the iPhone is gone: back to the desktop */
-        LOG("usb: iAP2 ended; waiting for the iPhone again");
-        sleep(2);
-        /* shortcut: assumes the NCM link-local address survives a replug (it is MAC-derived on most systems);
-           re-run usb_wait_ncm here if a reconnect never brings AirPlay back. */
-        while (usb_select_carplay()) sleep(2);
+        while (!usb_present()) sleep(1);
+        char ncm[IFNAMSIZ];
+        uint8_t mac[6] = {0};
+        if (usb_select_carplay() || usb_wait_ncm(ncm, sizeof ncm, ip, sizeof ip, mac, 30)) {
+            ui_status_problem("Could not start CarPlay over USB. Unplug the iPhone and plug it in again.");
+            while (usb_present()) sleep(1);
+            continue;
+        }
+        /* shortcut: one device id for whichever transport connected last; fine with one iPhone at a time */
+        snprintf(cfg.device_id, sizeof cfg.device_id, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2],
+                 mac[3], mac[4], mac[5]);
+        cfg.wireless = 0;
+        usb_run_iap2(&iap_usb);
+        video_release_screen(); /* the iPhone is gone: back to the UI or the desktop */
+        ui_status_ready();
+        LOG("usb: iAP2 ended; waiting for the iPhone to be unplugged");
+        while (usb_present()) sleep(1);
     }
     return NULL;
 }
 
+static void exe_dir(char *out, size_t n) {
+    long r = readlink("/proc/self/exe", out, n - 1);
+    out[r > 0 ? r : 0] = 0;
+    char *slash = strrchr(out, '/');
+    if (slash) *slash = 0;
+    else snprintf(out, n, ".");
+}
+
 int main(int argc, char **argv) {
-    static ap_config cfg = {
-        .name = "DiPlay", .model = "SY-9010", .manufacturer = "Bonroad", .source_version = "950.7.1",
-        .width = 1024, .height = 600, .fps = 60, .width_mm = 154, .height_mm = 90, /* 7" panel */
-        .wireless = 1, .fbdev = "/dev/fb0", .pcm = "default", .state_dir = "/var/lib/diplay",
-    };
-    static iap2_config iap = {.firmware = "1.0", .hardware = "1.0", .security = 2, .channel = 36};
-    const char *mfi_spec = NULL, *touch = NULL, *iface = NULL, *phone = NULL, *local_bt = NULL;
-    int port = 7000, iap_port = 0, same_lan = 0, c;
-    while ((c = getopt(argc, argv, "n:m:s:d:p:t:W:H:f:uarP:w:S:K:C:B:L:I:h")) != -1) {
+    const char *mfi_spec = NULL, *touch = NULL, *iface = NULL, *phone = NULL, *local_bt = NULL, *open_page = NULL;
+    int port = 7000, iap_port = 0, same_lan = 0, only_usb = 0, no_ui = 0, fps = 0, rhd = 0, c;
+    while ((c = getopt(argc, argv, "n:m:s:d:p:t:W:H:f:uarNU:P:w:S:K:C:B:L:I:h")) != -1) {
         switch (c) {
         case 'n': cfg.name = optarg; break;
         case 'm': mfi_spec = optarg; break;
@@ -108,21 +138,27 @@ int main(int argc, char **argv) {
         case 't': touch = optarg; break;
         case 'W': cfg.width = atoi(optarg); break;
         case 'H': cfg.height = atoi(optarg); break;
-        case 'f': cfg.fps = atoi(optarg); break;
-        case 'u': cfg.wireless = 0; iap.wired = 1; break;
+        case 'f': fps = atoi(optarg); break;
+        case 'u': only_usb = 1; break;
         case 'a': same_lan = 1; break;
-        case 'r': cfg.right_hand_drive = 1; break;
+        case 'r': rhd = 1; break;
+        case 'N': no_ui = 1; break;
+        case 'U': open_page = optarg; break;
         case 'P': port = atoi(optarg); break;
         case 'w': iface = optarg; break;
-        case 'S': iap.ssid = optarg; break;
-        case 'K': iap.passphrase = optarg; break;
-        case 'C': iap.channel = atoi(optarg); break;
+        case 'S': iap_wifi.ssid = optarg; break;
+        case 'K': iap_wifi.passphrase = optarg; break;
+        case 'C': iap_wifi.channel = atoi(optarg); break;
         case 'B': phone = optarg; break;
         case 'L': local_bt = optarg; break;
         case 'I': iap_port = atoi(optarg); break;
         default: usage(); return 2;
         }
     }
+    static settings set;
+    settings_load(&set, cfg.state_dir);
+    cfg.fps = fps ? fps : set.fps;
+    cfg.right_hand_drive = rhd || set.right_hand_drive;
     if (cfg.width <= 0 || cfg.height <= 0 || cfg.fps <= 0 || cfg.fps > 60) { usage(); return 2; }
     signal(SIGPIPE, SIG_IGN);
     if (identity_load(&cfg.id, cfg.state_dir)) { LOG("cannot load or create the identity in %s", cfg.state_dir); return 1; }
@@ -133,63 +169,85 @@ int main(int argc, char **argv) {
     static char bt_text[18], pk_hex[65], ip_text[INET6_ADDRSTRLEN];
     snprintf(bt_text, sizeof bt_text, "%s", cfg.device_id);
     for (int i = 0; i < 32; i++) sprintf(pk_hex + 2 * i, "%02x", cfg.id.pub[i]);
-    iap.name = cfg.name, iap.model = cfg.model, iap.manufacturer = cfg.manufacturer;
-    iap.serial = cfg.device_id, iap.ip = ip_text, iap.airplay_port = port;
-    iap.device_id = cfg.device_id, iap.public_key_hex = pk_hex, iap.source_version = cfg.source_version;
-    iap.mfi = cfg.mfi;
-    static wifi_network lan;
-    if (same_lan && !iap.wired) { /* "Existing Wi-Fi / Same LAN": take the network this machine is already on */
-        if (wifi_existing(&lan)) return 1;
-        iface = lan.ifname, iap.ssid = lan.ssid, iap.passphrase = lan.passphrase, iap.security = lan.security;
-        if (lan.channel) iap.channel = lan.channel;
+    iap2_config *both[2] = {&iap_wifi, &iap_usb};
+    for (int i = 0; i < 2; i++) {
+        iap2_config *k = both[i];
+        k->name = cfg.name, k->model = cfg.model, k->manufacturer = cfg.manufacturer;
+        k->serial = cfg.device_id, k->airplay_port = port;
+        k->device_id = cfg.device_id, k->public_key_hex = pk_hex, k->source_version = cfg.source_version;
+        k->mfi = cfg.mfi;
     }
-    if (iap.wired) {
-        /* Wired: CarPlay configuration, NCM link (IPv6 link-local), iAP2 inside com.apple.carkit.service.
-           AirPlay itself stays the wireless engine; the iPhone connects to ip_text over NCM. */
-        static char ncm_if[IFNAMSIZ];
-        uint8_t mac[6] = {0};
-        if (usb_select_carplay() || usb_wait_ncm(ncm_if, sizeof ncm_if, ip_text, sizeof ip_text, mac, 30)) return 1;
-        snprintf(cfg.device_id, sizeof cfg.device_id, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3],
-                 mac[4], mac[5]);
-        iap.charge_ma = 2400; /* DiPlay's default offer */
-        pthread_t th;
-        pthread_create(&th, NULL, usb_main, &iap);
-        pthread_detach(th);
-    } else if (iface) {
-        /* Wireless: the receiver is known by its hotspot interface (DiPlay uses the hotspot BSSID). */
+    iap_wifi.ip = ip_text;
+
+#ifdef HAVE_IMOBILEDEVICE
+    int wired_available = 1;
+    pthread_t uth;
+    pthread_create(&uth, NULL, usb_main, NULL);
+    pthread_detach(uth);
+#else
+    int wired_available = 0;
+    if (only_usb) LOG("USB CarPlay needs libimobiledevice: rebuild with make IMD=1");
+#endif
+
+    /* Wireless: a hotspot given with -w, or the Wi-Fi this machine is on ("Existing Wi-Fi / Same LAN"). */
+    static wifi_network lan;
+    int wireless_ready = 0;
+    if (!only_usb && !iface && (same_lan || (set.wireless && !iap_port))) {
+        if (set.wifi_mode == WIFI_HOTSPOT && !same_lan)
+            LOG("wifi: the built-in hotspot mode is not done yet; use Existing Wi-Fi, or -w with a hotspot");
+        else if (!wifi_existing(&lan)) {
+            iface = lan.ifname, iap_wifi.ssid = lan.ssid, iap_wifi.passphrase = lan.passphrase;
+            iap_wifi.security = lan.security;
+            if (lan.channel) iap_wifi.channel = lan.channel;
+        }
+    }
+    if (iface) {
+        /* The receiver is known by its Wi-Fi interface (DiPlay uses the hotspot BSSID). */
         struct in_addr addr;
         uint8_t mac[6];
-        if (iface_info(iface, &addr, mac)) { LOG("%s has no IPv4 address: start the hotspot first", iface); return 1; }
-        if (!iap.ssid || !iap.passphrase) { LOG("wireless needs -S ssid and -K passphrase"); return 1; }
-        snprintf(cfg.device_id, sizeof cfg.device_id, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3],
-                 mac[4], mac[5]);
-        inet_ntop(AF_INET, &addr, ip_text, sizeof ip_text);
-        if (local_bt) parse_mac(local_bt, iap.bt_mac);
+        if (iface_info(iface, &addr, mac)) LOG("%s has no IPv4 address: wireless CarPlay is off", iface);
+        else if (!iap_wifi.ssid || !iap_wifi.passphrase) LOG("wireless needs -S ssid and -K passphrase");
+        else wireless_ready = 1;
+        if (wireless_ready) {
+            snprintf(cfg.device_id, sizeof cfg.device_id, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2],
+                     mac[3], mac[4], mac[5]);
+            inet_ntop(AF_INET, &addr, ip_text, sizeof ip_text);
+            if (local_bt) parse_mac(local_bt, iap_wifi.bt_mac);
 #ifdef HAVE_BT
-        else if (bt_local_mac(iap.bt_mac)) LOG("warning: no local Bluetooth adapter; pass -L");
+            else if (bt_local_mac(iap_wifi.bt_mac)) LOG("warning: no local Bluetooth adapter; pass -L");
 #endif
-        snprintf(bt_text, sizeof bt_text, "%02X:%02X:%02X:%02X:%02X:%02X", iap.bt_mac[0], iap.bt_mac[1], iap.bt_mac[2],
-                 iap.bt_mac[3], iap.bt_mac[4], iap.bt_mac[5]);
-        cfg.iap2 = &iap;
-        mdns_config m = {cfg.name, cfg.device_id, cfg.model, cfg.source_version, cfg.id.id, pk_hex, 0x615653aee2ULL, port, addr};
-        mdns_start(&m);
-        if (!iap_port) {
+            snprintf(bt_text, sizeof bt_text, "%02X:%02X:%02X:%02X:%02X:%02X", iap_wifi.bt_mac[0], iap_wifi.bt_mac[1],
+                     iap_wifi.bt_mac[2], iap_wifi.bt_mac[3], iap_wifi.bt_mac[4], iap_wifi.bt_mac[5]);
+            cfg.iap2 = &iap_wifi;
+            mdns_config m = {cfg.name, cfg.device_id, cfg.model, cfg.source_version, cfg.id.id, pk_hex, 0x615653aee2ULL, port, addr};
+            mdns_start(&m);
+            if (!iap_port) {
 #ifdef HAVE_BT
-            bt_start(&iap, phone, cfg.state_dir); /* phone NULL: the paired iPhone, found automatically */
+                bt_start(&iap_wifi, phone ? phone : set.iphone, cfg.state_dir);
+                if (!set.autostart && !same_lan && !phone) bt_set_enabled(0); /* wait for Connect phone */
 #else
-            LOG("built without Bluetooth (make BT=1)");
+                LOG("built without Bluetooth (make BT=1)");
 #endif
-        }
-        if (iap_port) {
-            static void *args[2];
-            args[0] = &iap;
-            args[1] = &iap_port;
-            pthread_t th;
-            pthread_create(&th, NULL, iap2_tcp_main, args);
-            pthread_detach(th);
+            } else {
+                static void *args[2];
+                args[0] = &iap_wifi;
+                args[1] = &iap_port;
+                pthread_t th;
+                pthread_create(&th, NULL, iap2_tcp_main, args);
+                pthread_detach(th);
+            }
         }
     }
     cfg.bt_mac = bt_text;
+
+    if (!no_ui) {
+        char dir[512], assets[600];
+        exe_dir(dir, sizeof dir);
+        snprintf(assets, sizeof assets, "%s/assets", dir);
+        ui_config u = {cfg.fbdev, assets, cfg.state_dir, DIPLAY_VERSION, &set, wireless_ready, wired_available,
+                       argv, open_page};
+        ui_start(&u);
+    }
     touch_start(touch); /* NULL: the first touchscreen, else the touchpad */
     return airplay_serve(&cfg, port) ? 1 : 0;
 }

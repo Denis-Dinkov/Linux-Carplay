@@ -11,6 +11,12 @@ override CFLAGS += -g -fsanitize=undefined -fsanitize-trap=undefined
 endif
 MEDIA = $(shell pkg-config --cflags --libs libavcodec libavutil libswscale libswresample alsa)
 SSL = $(shell pkg-config --cflags --libs libcrypto)
+# The DiPlay-style UI: LVGL 9.2 (git submodule, fetched here when missing), compiled once into build/liblvgl.a.
+LVGL_DIR = third_party/lvgl
+$(shell [ -f $(LVGL_DIR)/lvgl.h ] || git submodule update --init $(LVGL_DIR) >&2)
+LVGL_SRC = $(shell find $(LVGL_DIR)/src -name '*.c' 2>/dev/null)
+LVGL_OBJ = $(patsubst %.c,build/%.o,$(LVGL_SRC))
+UI_FLAGS = -DLV_CONF_INCLUDE_SIMPLE -I$(LVGL_DIR) -DDIPLAY_VERSION='"$(shell git describe --always --dirty 2>/dev/null || echo dev)"'
 PROTO = src/bplist.c src/tlv8.c src/crypto.c src/pairing.c
 IAP2 = src/iap2.c src/mfi.c
 
@@ -28,15 +34,23 @@ endif
 
 all: diplay replay fake_iphone test_pacer test_proto
 
-diplay: src/main.c src/airplay.c src/mdns.c src/touch.c src/video.c src/audio.c src/pacer.c src/usb.c src/wifi.c $(PROTO) $(IAP2) $(BT_SRC)
-	$(CC) $(CFLAGS) $^ -o $@ $(MEDIA) $(SSL) $(BT_FLAGS) $(IMD_FLAGS) -lpthread -lm
+diplay: src/main.c src/airplay.c src/mdns.c src/touch.c src/video.c src/audio.c src/pacer.c src/usb.c src/wifi.c \
+        src/ui.c src/screen.c src/settings.c $(PROTO) $(IAP2) $(BT_SRC) build/liblvgl.a
+	$(CC) $(CFLAGS) $(UI_FLAGS) $(filter %.c,$^) build/liblvgl.a -o $@ $(MEDIA) $(SSL) $(BT_FLAGS) $(IMD_FLAGS) -lpthread -lm
 	$(MAKE) usbmuxd_carplay.so
 
 # Loaded into usbmuxd 1.1.1 by diplay -u so that it keeps CarPlay's USB configuration (see the file).
 usbmuxd_carplay.so: tools/usbmuxd_carplay.c
 	$(CC) $(filter-out -fsanitize% -fno-sanitize%,$(CFLAGS)) -shared -fPIC $< -o $@ -ldl # never sanitized: it runs inside usbmuxd
 
-replay: src/pacer.c src/video.c src/audio.c tools/replay.c
+build/liblvgl.a: $(LVGL_OBJ)
+	ar rcs $@ $^
+
+build/%.o: %.c src/lv_conf.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -w -DLV_CONF_INCLUDE_SIMPLE -I$(LVGL_DIR) -c $< -o $@
+
+replay: src/pacer.c src/video.c src/audio.c src/screen.c tools/replay.c
 	$(CC) $(CFLAGS) $^ -o $@ $(MEDIA) -lpthread -lm
 
 fake_iphone: tools/fake_iphone.c $(PROTO) $(IAP2)
@@ -45,7 +59,7 @@ fake_iphone: tools/fake_iphone.c $(PROTO) $(IAP2)
 test_pacer: src/pacer.c tests/test_pacer.c
 	$(CC) $(CFLAGS) $^ -o $@
 
-test_proto: tests/test_proto.c src/usb.c $(PROTO) $(IAP2)
+test_proto: tests/test_proto.c tests/ui_stub.c src/usb.c $(PROTO) $(IAP2)
 	$(CC) $(CFLAGS) $^ -o $@ $(SSL)
 
 test: test_pacer test_proto
@@ -53,6 +67,7 @@ test: test_pacer test_proto
 	./test_proto
 
 clean:
+	rm -rf build
 	rm -f diplay usbmuxd_carplay.so replay fake_iphone test_pacer test_proto
 
 .PHONY: all test clean

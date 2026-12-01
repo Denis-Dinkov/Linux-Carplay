@@ -3,6 +3,7 @@
  * with libavcodec instead of MediaCodec and the framebuffer instead of a SurfaceView. */
 #include "video.h"
 #include "pacer.h"
+#include "screen.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -163,57 +164,7 @@ done:
     return NULL;
 }
 
-#include <linux/vt.h>
-#include <signal.h>
-
-/* A desktop (X/Wayland) covers /dev/fb0. While a screen stream runs, switch to a free text console so the
-   desktop lets go of the display; switch back when the stream ends, so nothing stays black without CarPlay. */
-static int vt_ctl = -1, vt_tty = -1, vt_prev = -1;
-
-static void vt_release(void) {
-    if (vt_tty >= 0) {
-        if (write(vt_tty, "\033[?25h", 6) < 0) { /* cursor back; nothing else to undo */ }
-        close(vt_tty);
-        vt_tty = -1;
-    }
-    if (vt_ctl >= 0 && vt_prev > 0) ioctl(vt_ctl, VT_ACTIVATE, vt_prev);
-    vt_prev = -1;
-}
-
-static void vt_signal(int sig) {
-    (void)sig;
-    vt_release();
-    _exit(0);
-}
-
-static void vt_take(void) {
-    struct vt_stat st;
-    int n = 0;
-    char path[32];
-    if (vt_ctl < 0) {
-        if ((vt_ctl = open("/dev/tty0", O_RDWR)) < 0) return; /* no consoles (or not root): draw where we are */
-        atexit(vt_release);
-        signal(SIGINT, vt_signal);
-        signal(SIGTERM, vt_signal);
-        signal(SIGHUP, vt_signal);
-    }
-    if (vt_tty >= 0 || ioctl(vt_ctl, VT_GETSTATE, &st)) return;
-    /* not VT_OPENQRY's first free one: on Ubuntu that is tty1, where GDM's login screen lives */
-    for (int i = 8; i < 16 && !n; i++)
-        if (!(st.v_state & (1 << i)) && i != st.v_active) n = i;
-    if (!n && (ioctl(vt_ctl, VT_OPENQRY, &n) || n <= 0)) return;
-    snprintf(path, sizeof path, "/dev/tty%d", n);
-    if ((vt_tty = open(path, O_RDWR)) < 0) return;
-    vt_prev = st.v_active;
-    ioctl(vt_ctl, VT_ACTIVATE, n);
-    ioctl(vt_ctl, VT_WAITACTIVE, n);
-    /* Stay in KD_TEXT: only a text console makes the kernel scan out /dev/fb0 again after a desktop let go
-       (KD_GRAPHICS left a real laptop black). Clear it and hide the cursor instead. */
-    if (write(vt_tty, "\033[2J\033[H\033[?25l", 13) < 0) { /* nothing to undo */ }
-    fprintf(stderr, "screen: CarPlay on console %d; console %d comes back when it ends\n", n, vt_prev);
-}
-
-void video_release_screen(void) { vt_release(); }
+void video_release_screen(void) { screen_video_ended(); }
 
 static void *render_main(void *arg) {
     video *v = arg;
@@ -231,7 +182,7 @@ static void *render_main(void *arg) {
         int64_t now = mono_ns();
         int late = r.target <= now; /* no usable time, or left the decoder after its time: show at once */
         if (!late) sleep_until(r.target);
-        vt_take(); /* only once a picture exists: never a black console waiting for CarPlay */
+        screen_video_frame(); /* only once a picture exists: never a black console waiting for CarPlay */
         blit(v, r.f);
         av_frame_free(&r.f);
 
@@ -284,7 +235,7 @@ fail:
     if (v->fbmem) munmap(v->fbmem, v->fblen);
     if (v->fb >= 0) close(v->fb);
     free(v);
-    vt_release();
+    screen_video_ended();
     return NULL;
 }
 
@@ -335,5 +286,5 @@ void video_close(video *v) {
     munmap(v->fbmem, v->fblen);
     close(v->fb);
     free(v);
-    vt_release();
+    screen_video_ended();
 }

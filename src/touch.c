@@ -2,6 +2,8 @@
  * (ABS_MT_SLOT / ABS_MT_TRACKING_ID) and single-touch panels or tablets (ABS_X/ABS_Y + BTN_TOUCH/BTN_LEFT). */
 #include "touch.h"
 #include "airplay.h"
+#include "screen.h"
+#include "ui.h"
 #include "util.h"
 
 #include <fcntl.h>
@@ -45,7 +47,8 @@ static void *touch_main(void *arg) {
                 f[i].dirty = 0;
                 double x = (double)(f[i].x - ax.minimum) / (ax.maximum - ax.minimum);
                 double y = (double)(f[i].y - ay.minimum) / (ay.maximum - ay.minimum);
-                airplay_touch(i, f[i].down, x, y);
+                if (screen_get() == SCREEN_VIDEO) airplay_touch(i, f[i].down, x, y);
+                else if (i == 0) ui_touch(f[0].down, x, y); /* the UI takes one finger */
             }
         }
     }

@@ -29,7 +29,7 @@ command -v ffmpeg >/dev/null || { echo "needs ffmpeg (sudo apt install ffmpeg)";
 start_diplay() { # $1: log file
     rm -rf "$W/state"
     ./diplay -s "$W/state" -m local:$M -f $FPS -t /dev/input/event0 -p "${PCM:-default}" \
-        -w $IFACE -S DiPlay-Test -K testpass123 -C 36 -L 11:22:33:44:55:66 -I 7001 >"$1" 2>&1 &
+        -w $IFACE -S DiPlay-Test -K testpass123 -C 36 -L 11:22:33:44:55:66 -I 7001 -N >"$1" 2>&1 &
     D=$!
     sleep 1
 }

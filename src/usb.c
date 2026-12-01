@@ -1,4 +1,5 @@
 #include "usb.h"
+#include "ui.h"
 #include "util.h"
 
 #include <arpa/inet.h>
@@ -162,6 +163,11 @@ static void usbmuxd_restart(void) {
     LOG("usb: restarting usbmuxd on the CarPlay configuration");
     if (system("systemctl restart usbmuxd >/dev/null 2>&1")) LOG("usb: could not restart usbmuxd");
     sleep(2);
+}
+
+int usb_present(void) {
+    char dev[256];
+    return find_apple(dev, sizeof dev) == 0;
 }
 
 int usb_select_carplay(void) {
@@ -338,11 +344,15 @@ int usb_run_iap2(const iap2_config *cfg) {
     for (int t = 0; t < 120; t++) {
         le = lockdownd_client_new_with_handshake(dev, &cl, "diplay");
         if (le == LOCKDOWN_E_SUCCESS) break;
-        if (t == 0) LOG("usb: unlock the iPhone and tap Trust (waiting up to 2 minutes)");
+        if (t == 0) {
+            LOG("usb: unlock the iPhone and tap Trust (waiting up to 2 minutes)");
+            ui_status_problem("Unlock your iPhone and tap Trust.");
+        }
         sleep(1);
     }
     if (le != LOCKDOWN_E_SUCCESS) {
         LOG("usb: lockdown handshake failed (error %d): the iPhone was not trusted", le);
+        ui_status_problem("Unlock the iPhone and tap Trust, then plug it in again.");
     } else if ((le = lockdownd_start_service(cl, "com.apple.carkit.service", &svc)) != LOCKDOWN_E_SUCCESS || !svc) {
         LOG("usb: could not start com.apple.carkit.service (error %d)", le);
     } else if ((se = service_client_new(dev, svc, &sc)) != SERVICE_E_SUCCESS) {
@@ -351,6 +361,7 @@ int usb_run_iap2(const iap2_config *cfg) {
             svc->ssl_enabled);
     } else {
         LOG("usb: com.apple.carkit.service open; starting iAP2");
+        ui_status_connecting("iPhone (USB)");
         /* the Lockdown session stays open for the service's lifetime, as in DiPlay */
         r = iap2_run(cfg, "usb", 1, 1, carkit_read, carkit_write, sc);
     }

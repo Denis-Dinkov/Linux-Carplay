@@ -27,6 +27,9 @@ int airplay_serve(const ap_config *cfg, int port);
 /* Touch for the current session; x and y are 0..1. Two slots. Returns 0 when sent. */
 int airplay_touch(int slot, int down, double x, double y);
 
+/* Ends the current session (the UI's Disconnect). */
+void airplay_disconnect(void);
+
 /* Fills device_id from the identity's public key (stable, locally administered MAC form). */
 void airplay_device_id(ap_config *cfg);
 
