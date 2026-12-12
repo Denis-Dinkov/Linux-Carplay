@@ -603,9 +603,35 @@ static void *audio_main(void *arg) {
     audio *out = NULL;
     uint8_t wire[4096], nonce[12];
     int64_t last = mono_ns();
+    /* When the kernel got each packet off the Wi-Fi card vs when this thread read it: tells a network gap from
+       this program stalling. */
+    int on = 1;
+    setsockopt(a->fd, SOL_SOCKET, SO_TIMESTAMPNS, &on, sizeof on);
+    int64_t k_prev = 0, u_prev = 0, k_gap = 0, u_gap = 0, report_at = mono_ns() + 5 * SEC;
     while (!a->stop) {
-        ssize_t n = recv(a->fd, wire, sizeof wire, 0);
+        char cbuf[CMSG_SPACE(sizeof(struct timespec))];
+        struct iovec iov = {wire, sizeof wire};
+        struct msghdr mh = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof cbuf};
+        ssize_t n = recvmsg(a->fd, &mh, 0);
         int64_t now = mono_ns();
+        if (n > 0) {
+            for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c))
+                if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SO_TIMESTAMPNS) {
+                    struct timespec ts;
+                    memcpy(&ts, CMSG_DATA(c), sizeof ts);
+                    int64_t k = ts.tv_sec * SEC + ts.tv_nsec;
+                    if (k_prev && k - k_prev > k_gap) k_gap = k - k_prev;
+                    k_prev = k;
+                }
+            if (u_prev && now - u_prev > u_gap) u_gap = now - u_prev;
+            u_prev = now;
+            if (now >= report_at) {
+                LOG("audio net type=%d: longest gap on the network %lld ms, in this program %lld ms", a->type,
+                    (long long)(k_gap / 1000000), (long long)(u_gap / 1000000));
+                k_gap = u_gap = 0;
+                report_at = now + 5 * SEC;
+            }
+        }
         if (a->want_mic && !a->mic && (n > 0 || (a->mic_silent && now - a->setup_ns >= 500000000LL))) {
             if (n <= 0) LOG("airplay: microphone started without downlink audio type=%d audioType=%s", a->type, a->audio_type);
             a->mic = mic_start(&a->mc);
