@@ -20,3 +20,4 @@ vm/soak.csv
 vm/ui-*.png
 vm/ui-*.log
 vm/qmon.sock
+__pycache__/

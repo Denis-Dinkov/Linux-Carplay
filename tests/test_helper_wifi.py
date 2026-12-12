@@ -3,6 +3,9 @@
 import importlib.machinery
 import importlib.util
 import os
+import sys
+
+sys.dont_write_bytecode = True  # no __pycache__ next to the packaged helper
 
 path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "packaging", "diplay-helper")
 loader = importlib.machinery.SourceFileLoader("helper", path)
