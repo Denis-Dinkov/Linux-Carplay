@@ -616,7 +616,8 @@ def main():
         cmd += ["-c", opts["--charge"]]
     mode = opts["--mode"]
     iface = None
-    if station_restore():  # a previous run that was killed
+    keep = opts.get("--keep") == "1" and mode in ("hotspot", "p2p")
+    if not keep and station_restore():  # a previous run left the card to DiPlay
         hotspot_down()
     if mode == "usb":
         cmd.append("-u")
@@ -665,12 +666,14 @@ def main():
         log(line)
     code = proc.wait()
     scan_resume()
-    released = station_restore()
-    if mode in ("hotspot", "p2p") and opts.get("--keep") == "1" and iface != wifi_station()[0] and not released:
+    if keep and iface != wifi_station()[0]:
+        # "Keep the hotspot on": the card stays DiPlay's (no home Wi-Fi), so the next connection skips ~3 s
         log("hotspot: kept on for the next connection")
-    elif mode in ("hotspot", "p2p"):
-        hotspot_down()
-        log("hotspot: stopped")
+    else:
+        station_restore()
+        if mode in ("hotspot", "p2p"):
+            hotspot_down()
+            log("hotspot: stopped")
     log("helper: diplay exited with code %d" % code)
     sys.exit(code if code >= 0 else 0)
 

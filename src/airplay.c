@@ -750,7 +750,8 @@ static pv *setup_audio(session *s, int type, const pv *st) {
     else for (size_t i = 0; i < sizeof pcm / sizeof pcm[0]; i++) if (bits == pcm[i].bit) a->rate = pcm[i].rate, a->channels = pcm[i].ch;
     /* DiPlay's buffers: music outlasts Wi-Fi gaps; calls start a little later over Wi-Fi; prompts stay short. */
     int media = type == ST_MAIN_HIGH_AUDIO || !strcasecmp(atype, "media");
-    a->start_ms = media ? (s->cfg->wireless ? 300 : 150) : !strcasecmp(atype, "telephony") && s->cfg->wireless ? 120 : 40;
+    /* 500 ms: DiPlay's "more stable" wireless preset; the iPhone pauses its music packets for up to ~460 ms */
+    a->start_ms = media ? (s->cfg->wireless ? 500 : 150) : !strcasecmp(atype, "telephony") && s->cfg->wireless ? 120 : 40;
     setup_mic(s, a, st, bits);
     int dport = 0, cport = 0;
     if (stream_key(s, conn, a->key) || (a->fd = listen_any(SOCK_DGRAM, &dport)) < 0) return NULL;

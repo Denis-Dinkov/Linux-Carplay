@@ -30,6 +30,8 @@ struct audio {
     int packets, lost, filled, underruns, overflow, trimmed, late;
     size_t min_level;      /* lowest fill while playing, this stats period */
     int64_t last_rx, max_gap; /* packet arrivals */
+    int16_t *prev;            /* the last packet, replayed quieter where one was lost */
+    size_t prev_n;
     int64_t stats_at;
 };
 
@@ -231,11 +233,23 @@ void audio_packet(audio *a, uint16_t seq, const int16_t *pcm, int frames) {
         if (a->playing) {
             size_t fill = (size_t)lost * n;
             if (fill > a->start) fill = a->start;
-            push(a, NULL, fill);
+            /* Repeat the last packet at half volume instead of silence: a lost 21 ms packet is far less audible. */
+            for (size_t done = 0; done < fill;) {
+                size_t k = a->prev_n && fill - done >= a->prev_n ? a->prev_n : fill - done;
+                if (a->prev_n && k == a->prev_n) {
+                    for (size_t i = 0; i < k * 2; i++) a->prev[i] /= 2;
+                    push(a, a->prev, k);
+                } else {
+                    push(a, NULL, k);
+                }
+                done += k;
+            }
             a->filled += (int)fill;
         }
     }
     push(a, p, n);
+    if (n && n != a->prev_n) { free(a->prev); a->prev = malloc(n * 2 * sizeof *a->prev); a->prev_n = a->prev ? n : 0; }
+    if (a->prev) memcpy(a->prev, p, n * 2 * sizeof *p);
     /* Lag guard: a backlog far above the start level (a burst that never drained, or a slow sound card
      * clock) is dropped back to the start level, so latency stays bounded. */
     size_t limit = a->start + RATE / 5; /* DiPlay's MediaAudioBuffer: 200 ms of headroom above the start level */
@@ -282,6 +296,7 @@ void audio_close(audio *a) {
     }
     pthread_mutex_unlock(&life);
     free(a->ring);
+    free(a->prev);
     swr_free(&a->swr);
     free(a);
 }
