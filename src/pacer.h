@@ -31,7 +31,8 @@ typedef struct {
 void pacing_delay_init(pacing_delay *d, int64_t initial_ns);
 void pacing_delay_frame(pacing_delay *d, int64_t needed_ns);
 
-/* Packets lost before each RTP sequence number; follows a restart after 4 late packets in a row. */
+/* Packets lost before each RTP sequence number, or -1 for a duplicate or late packet (its place was already filled
+   with silence: drop it); follows a restart after 4 late packets in a row. */
 typedef struct {
     int last, late_in_row;
 } rtp_gap;

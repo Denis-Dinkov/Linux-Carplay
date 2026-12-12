@@ -73,10 +73,10 @@ int rtp_gap_lost(rtp_gap *g, uint16_t seq) {
         return 0;
     }
     int step = (seq - g->last) & 0xffff;
-    if (step == 0) return 0;
+    if (step == 0) return -1; /* duplicate */
     if (step >= 0x8000) {
         /* Reordering makes one or two packets late; a run of them means the sequence restarted. */
-        if (++g->late_in_row < 4) return 0;
+        if (++g->late_in_row < 4) return -1;
         g->late_in_row = 0;
         g->last = seq;
         return 0;

@@ -27,7 +27,9 @@ struct audio {
     rtp_gap gap;
     SwrContext *swr;
     int in_rate, in_ch;
-    int packets, lost, filled, underruns, overflow, trimmed;
+    int packets, lost, filled, underruns, overflow, trimmed, late;
+    size_t min_level;      /* lowest fill while playing, this stats period */
+    int64_t last_rx, max_gap; /* packet arrivals */
     int64_t stats_at;
 };
 
@@ -108,6 +110,7 @@ static void *mixer_main(void *arg) {
             }
             a->head = (a->head + n) % a->cap;
             a->count -= n;
+            if (a->count < a->min_level) a->min_level = a->count;
             if (n < PERIOD) { a->playing = 0; a->underruns++; } /* ran dry: refill to the start level */
         }
         pthread_mutex_unlock(&mix.mu);
@@ -153,6 +156,7 @@ audio *audio_open(const char *device, int rate, int channels, int start_ms) {
     a->in_rate = rate, a->in_ch = channels;
     rtp_gap_init(&a->gap);
     a->stats_at = mono_ns();
+    a->min_level = (size_t)-1;
     if (rate != RATE || channels != 2) {
         AVChannelLayout in, out = AV_CHANNEL_LAYOUT_STEREO;
         av_channel_layout_default(&in, channels);
@@ -210,7 +214,16 @@ void audio_packet(audio *a, uint16_t seq, const int16_t *pcm, int frames) {
         p = converted;
     }
     int lost = rtp_gap_lost(&a->gap, seq);
+    int64_t arrived = mono_ns();
     pthread_mutex_lock(&mix.mu);
+    if (a->last_rx && arrived - a->last_rx > a->max_gap) a->max_gap = arrived - a->last_rx;
+    a->last_rx = arrived;
+    if (lost < 0) { /* duplicate, or late: silence already played in its place */
+        a->late++;
+        pthread_mutex_unlock(&mix.mu);
+        free(converted);
+        return;
+    }
     a->packets++;
     if (lost > 0) {
         a->lost += lost;
@@ -234,10 +247,13 @@ void audio_packet(audio *a, uint16_t seq, const int16_t *pcm, int frames) {
     }
     int64_t now = mono_ns();
     if (now - a->stats_at >= 5000000000LL) {
-        fprintf(stderr, "audio stats %dHz packets=%d lost=%d filled=%dms underruns=%d trimmed=%dms overflow=%d level=%zums card=%ldms on=%s xruns=%d\n",
+        fprintf(stderr, "audio stats %dHz packets=%d lost=%d filled=%dms underruns=%d trimmed=%dms overflow=%d level=%zums min=%zums gap=%lldms late=%d card=%ldms on=%s xruns=%d\n",
                 a->in_rate, a->packets, a->lost, a->filled * 1000 / RATE, a->underruns, a->trimmed * 1000 / RATE, a->overflow,
-                a->count * 1000 / RATE, mix.queued * 1000 / RATE, mix.on_console ? "console" : "desktop", mix.xruns);
-        a->packets = a->lost = a->filled = a->underruns = a->overflow = a->trimmed = 0;
+                a->count * 1000 / RATE, (a->min_level == (size_t)-1 ? 0 : a->min_level) * 1000 / RATE,
+                (long long)(a->max_gap / 1000000), a->late, mix.queued * 1000 / RATE, mix.on_console ? "console" : "desktop", mix.xruns);
+        a->packets = a->lost = a->filled = a->underruns = a->overflow = a->trimmed = a->late = 0;
+        a->min_level = (size_t)-1;
+        a->max_gap = 0;
         a->stats_at = now;
     }
     pthread_mutex_unlock(&mix.mu);

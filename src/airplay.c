@@ -621,7 +621,11 @@ static void *audio_main(void *arg) {
         size_t sealed = (size_t)n - 12 - 8;
         memset(nonce, 0, 4);
         memcpy(nonce + 4, wire + n - 8, 8);
-        if (chacha_open(a->key, nonce, wire + 4, 8, wire + 12, sealed, wire + 12)) continue;
+        if (chacha_open(a->key, nonce, wire + 4, 8, wire + 12, sealed, wire + 12)) {
+            static int bad;
+            if (bad++ < 5) LOG("airplay: audio type %d packet of %zd bytes failed to decrypt", a->type, n);
+            continue;
+        }
         last = now;
         uint32_t sample = (uint32_t)wire[4] << 24 | (uint32_t)wire[5] << 16 | (uint32_t)wire[6] << 8 | wire[7];
         if (!a->started) {

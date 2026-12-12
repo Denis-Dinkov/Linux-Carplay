@@ -37,12 +37,12 @@ int main(void) {
     assert(rtp_gap_lost(&g, 65534) == 0);
     assert(rtp_gap_lost(&g, 65535) == 0);
     assert(rtp_gap_lost(&g, 2) == 2); /* lost 0 and 1 across the wrap */
-    assert(rtp_gap_lost(&g, 2) == 0);
-    assert(rtp_gap_lost(&g, 1) == 0); /* late */
+    assert(rtp_gap_lost(&g, 2) == -1); /* duplicate */
+    assert(rtp_gap_lost(&g, 1) == -1); /* late */
     /* 40000 is more than half the space after 2, so it reads as "behind": a restart. */
-    for (int i = 0; i < 3; i++) assert(rtp_gap_lost(&g, (uint16_t)(40000 + i)) == 0);
-    assert(rtp_gap_lost(&g, 40003) == 0); /* 4th late in a row: restart followed */
-    assert(rtp_gap_lost(&g, 40005) == 1);
+    for (int i = 0; i < 2; i++) assert(rtp_gap_lost(&g, (uint16_t)(40000 + i)) == -1);
+    assert(rtp_gap_lost(&g, 40002) == 0); /* 4th late in a row (with 1 above): restart followed */
+    assert(rtp_gap_lost(&g, 40004) == 1);
 
     puts("test_pacer: ok");
     return 0;
