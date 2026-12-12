@@ -62,8 +62,6 @@ struct video {
     struct SwsContext *sws;
     int sws_w, sws_h, sws_fmt;
     AVFrame *page_frame; /* the framebuffer page as a frame, for sws_scale_frame */
-    uint8_t *shadow;     /* one page in normal memory: the scaler's scattered writes to uncached framebuffer
-                            memory cost 8 ms a frame, one sequential copy about 1 ms */
     int64_t draw_ns, draw_n; /* render thread only */
 
     /* stats, under mu */
@@ -142,23 +140,19 @@ static void blit(video *v, const AVFrame *f) {
     dst->format = v->fbfmt;
     dst->width = (int)v->var.xres;
     dst->height = (int)v->var.yres;
-    uint8_t *page = v->fbmem + (size_t)next * v->page_bytes;
-    if (!v->shadow) v->shadow = malloc(v->page_bytes);
-    uint8_t *target = v->shadow ? v->shadow : page;
-    dst->data[0] = target;
+    dst->data[0] = v->fbmem + (size_t)next * v->page_bytes;
     dst->linesize[0] = (int)v->fix.line_length;
     /* sws_scale_frame writes into a destination only when it has a buffer; without one it allocates its own
        and the screen never changes. Wrap the page (nothing to free: it is the mapped framebuffer). */
     dst->buf[0] = av_buffer_create(dst->data[0], v->page_bytes, keep_page, NULL, 0);
     int r = dst->buf[0] ? sws_scale_frame(v->sws, dst, f) : -1;
     av_buffer_unref(&dst->buf[0]);
-    if (r < 0 || dst->data[0] != target) {
-        dst->data[0] = target;
+    if (r < 0 || dst->data[0] != v->fbmem + (size_t)next * v->page_bytes) {
+        dst->data[0] = v->fbmem + (size_t)next * v->page_bytes;
         uint8_t *d[4] = {dst->data[0]};
         int stride[4] = {dst->linesize[0]};
         sws_scale(v->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, d, stride);
     }
-    if (target != page) memcpy(page, target, v->page_bytes);
     if (v->pages > 1) {
         v->var.yoffset = (uint32_t)next * v->var.yres;
         if (ioctl(v->fb, FBIOPAN_DISPLAY, &v->var) == 0) v->page = next;
@@ -428,7 +422,6 @@ void video_close(video *v) {
     sws_freeContext(v->sws);
     v->page_frame->data[0] = NULL; /* the framebuffer, not ours to free */
     av_frame_free(&v->page_frame);
-    free(v->shadow);
     munmap(v->fbmem, v->fblen);
     close(v->fb);
     free(v);

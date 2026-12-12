@@ -312,7 +312,6 @@ def station_restore():
     except OSError:
         return False
     run("nmcli", "device", "set", sta, "managed", "yes")
-    run("nmcli", "device", "set", sta, "autoconnect", "yes")  # "device disconnect" turned it off
     log("wifi: NetworkManager has %s again" % sta)
     return True
 
@@ -369,14 +368,6 @@ def hotspot_up():
             break
         time.sleep(0.25)
         channel, band = station_channel(sta)
-    if band == "bg":
-        # Beside a 2.4 GHz home network the access point shares the radio and its crowded channel: Wi-Fi lost up
-        # to 31 audio packets in 5 s (none without it). Leave it while CarPlay runs, as in the car; 5 GHz stays.
-        log("wifi: leaving the 2.4 GHz home network on %s while CarPlay runs (it comes back after)" % sta)
-        run("nmcli", "device", "disconnect", sta)
-        with open(os.path.join(LOGDIR, "unmanaged"), "w") as f:
-            f.write(sta)  # station_restore reconnects it, also when the access point falls back to the card
-        channel, band = 0, None
     if pid_alive("wpa.pid"):
         kept = network_alive(AP_IF, "AP", ssid, channel or None)  # on the road: any channel it was left on
         if kept and (channel or kept <= 14):
