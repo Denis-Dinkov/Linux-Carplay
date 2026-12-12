@@ -15,6 +15,8 @@ cd "$(dirname "$0")"
 MEM=128 EXTRA="" DISPLAY_OPT="-display cocoa" AUDIO=coreaudio
 [ "${1:-}" = build ] && MEM=1024
 [ "${1:-}" = test ] && EXTRA=" diplay.autotest" DISPLAY_OPT="-display none" AUDIO=none
+# vm/run.sh ui: headless with a monitor socket; vm/ui-shots.sh saves a screendump of every page
+[ "${1:-}" = ui ] && EXTRA=" diplay.ui" DISPLAY_OPT="-display none -monitor unix:qmon.sock,server,nowait" AUDIO=none
 [ "${1:-}" = soak ] && EXTRA=" diplay.soak diplay.minutes=${2:-30} diplay.only=${3:-all}" DISPLAY_OPT="-display none" AUDIO=none
 [ "${1:-}" = demo ] && EXTRA=" diplay.autotest diplay.keep" # window + the test, stays up afterwards
 

@@ -552,7 +552,8 @@ def main():
     os.makedirs(STATE, mode=0o700, exist_ok=True)
     w, h = opts["--size"].split("x")
     cmd = [LIB + "/diplay", "-m", "local:" + MFI, "-s", STATE, "-n", opts["--name"],
-           "-W", w, "-H", h, "-f", opts["--fps"], "-p", opts["--pcm"]]
+           "-W", w, "-H", h, "-f", opts["--fps"], "-p", opts["--pcm"],
+           "-N"]  # the window is diplay-app (GTK); no framebuffer UI of its own
     if opts["--rhd"] == "1":
         cmd.append("-r")
     if "--phone" in opts and opts["--mode"] != "usb":

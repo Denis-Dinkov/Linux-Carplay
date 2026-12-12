@@ -6,6 +6,17 @@ if ! apk info -e $PKGS >/dev/null 2>&1; then
     apk add --no-progress $PKGS
 fi
 
+# vm/run.sh ui: build, then show each UI page for 25 s ("UI SHOT <page>" on the serial console) for screendumps.
+if grep -q diplay.ui /proc/cmdline; then
+    cd /src && make diplay IMD=1 2>&1 | grep -E "error|warning: " ; ls -la diplay
+    for page in home settings picker connecting; do
+        ./diplay -s /root/ui-state -m local:/src/mfi -U $page >/root/ui-$page.log 2>&1 &
+        sleep 15; echo "UI SHOT $page"; sleep 10; kill $!; wait $! 2>/dev/null
+    done
+    cp /root/ui-*.log /src/vm/ 2>/dev/null
+    echo "AUTOTEST DONE"; poweroff -f
+fi
+
 # vm/run.sh soak: stability/performance soak (scripts/soak_fake.sh), then power off.
 if grep -q diplay.soak /proc/cmdline; then
     MINUTES=$(sed -n 's/.*diplay.minutes=\([0-9]*\).*/\1/p' /proc/cmdline) \
