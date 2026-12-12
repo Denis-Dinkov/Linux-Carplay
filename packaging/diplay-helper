@@ -291,6 +291,31 @@ def scan_pause(sta):
     log("wifi: background scans paused on %s while CarPlay runs (%s)" % (sta, r or "no answer"))
 
 
+def station_quiet(sta):
+    """No home Wi-Fi (in the car, or Wi-Fi just switched on): NetworkManager keeps scanning for known networks
+    and would join one on another channel mid-session; each scan takes the radio away for up to a second and
+    the music drops. Leave the card to DiPlay while CarPlay runs; station_restore gives it back."""
+    run("nmcli", "device", "set", sta, "managed", "no")
+    with open(os.path.join(LOGDIR, "unmanaged"), "w") as f:
+        f.write(sta)
+    log("wifi: no home Wi-Fi; NetworkManager pauses on %s while CarPlay runs (no background scans)" % sta)
+
+
+def station_restore():
+    """Returns True when the card was given back (the access point then has to go: it may be on another
+    channel than the network NetworkManager joins next)."""
+    path = os.path.join(LOGDIR, "unmanaged")
+    try:
+        with open(path) as f:
+            sta = f.read().strip()
+        os.remove(path)
+    except OSError:
+        return False
+    run("nmcli", "device", "set", sta, "managed", "yes")
+    log("wifi: NetworkManager has %s again" % sta)
+    return True
+
+
 def scan_resume():
     path = os.path.join(LOGDIR, "bgscan")
     try:
@@ -346,6 +371,8 @@ def hotspot_up():
     if pid_alive("wpa.pid"):
         kept = network_alive(AP_IF, "AP", ssid, channel or None)  # on the road: any channel it was left on
         if kept and (channel or kept <= 14):
+            if not channel:
+                station_quiet(sta)
             radio_awake(AP_IF, sta)
             log("hotspot: '%s' still up on %s, channel %d (kept from the last connection)" % (ssid, AP_IF, kept))
             return AP_IF, ssid, psk, kept
@@ -378,6 +405,8 @@ def hotspot_up():
         except RuntimeError as e:
             hotspot_down()
             raise RuntimeError("%s; %s" % (err, e))
+    if iface == AP_IF and not station_channel(sta)[0]:
+        station_quiet(sta)  # after the access point: the fallback on the card itself needs NetworkManager
     radio_awake(iface, sta)
     log("hotspot: '%s' up on %s, channel %d (%s GHz), %s" % (ssid, iface, channel, "2.4" if band == "bg" else "5", AP_ADDR))
     return iface, ssid, psk, channel
@@ -572,6 +601,8 @@ def main():
         cmd += ["-c", opts["--charge"]]
     mode = opts["--mode"]
     iface = None
+    if station_restore():  # a previous run that was killed
+        hotspot_down()
     if mode == "usb":
         cmd.append("-u")
         run("systemctl", "start", "usbmuxd")
@@ -619,7 +650,8 @@ def main():
         log(line)
     code = proc.wait()
     scan_resume()
-    if mode in ("hotspot", "p2p") and opts.get("--keep") == "1" and iface != wifi_station()[0]:
+    released = station_restore()
+    if mode in ("hotspot", "p2p") and opts.get("--keep") == "1" and iface != wifi_station()[0] and not released:
         log("hotspot: kept on for the next connection")
     elif mode in ("hotspot", "p2p"):
         hotspot_down()
