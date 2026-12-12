@@ -1,8 +1,68 @@
 # DiPlay за Linux
 
-Linux порт на [DiPlay](https://github.com/shihabal3amri/DiPlay) (CarPlay приемник за Android коли), насочен към
-Bonroad 7" Linux медия (платка SY-9010-V2.2, Audi A4 B7). Код на C, без JVM — устройството има ~128 MB RAM
-и 16 MB флаш.
+Apple CarPlay на Linux компютър: безжично (Wi-Fi + Bluetooth) или с USB кабел. Порт на
+[DiPlay](https://github.com/shihabal3amri/DiPlay) (CarPlay приемник за Android коли) на C. На Ubuntu се
+инсталира като нормално приложение с иконка в менюто; самата програма `diplay` върви и на малки Linux медии
+(Bonroad 7", платка SY-9010-V2.2, ~128 MB RAM).
+
+Стабилна версия: **v1**.
+
+## Инсталиране на нова машина
+
+Нужни са Wi-Fi и Bluetooth на компютъра и iPhone с включени Wi-Fi и Bluetooth. Тествано на Ubuntu 26.04
+(Intel AX201 Wi-Fi); би трябвало да върви на Ubuntu 24.04 и по-нови.
+
+**1. Инструменти за компилиране** (веднъж):
+
+```bash
+sudo apt install -y git build-essential pkg-config libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libasound2-dev libssl-dev libbluetooth-dev libimobiledevice-dev
+```
+
+**2. Сваляне на v1:**
+
+```bash
+git clone --recurse-submodules --shallow-submodules --branch v1 https://github.com/Denis-Dinkov/Linux-Carplay.git
+```
+
+**3. Пакет и инсталиране:**
+
+```bash
+cd Linux-Carplay && make deb
+```
+
+```bash
+sudo apt install ./diplay_1_amd64.deb
+```
+
+apt слага сам всичко нужно за работа: usbmuxd, GTK, wpa_supplicant, dnsmasq и драйвера за хардуерно
+декодиране на видеото на Intel.
+
+**4. Веднъж:** сдвоете iPhone с компютъра от Bluetooth настройките на компютъра. Ако ще слушате на Bluetooth
+тонколона, излезте и влезте отново в системата (или пуснете `systemctl --user restart wireplumber`).
+
+**5. Пускане:** менюто с приложения → **DiPlay** → **Свързване на телефона**. Първия път iPhone пита дали да
+ползва CarPlay — разрешете. После DiPlay се свързва сам при всяко отваряне и когато iPhone дойде наблизо.
+
+Добре е да знаете:
+
+- **Wi-Fi.** DiPlay пуска собствена мрежа (`DiPlay-XXXX`), рутер не трябва. Сам проверява дали Wi-Fi картата
+  може да пусне мрежа на 5 GHz и ако може, ползва 5 GHz (по-стабилно), иначе 2.4 GHz. Докато в настройките е
+  включено „Остави хотспота включен“, Wi-Fi картата е заета от DiPlay и компютърът няма интернет по Wi-Fi.
+- **Звук.** Отива към избрания в системата изход: тонколоните на компютъра, HDMI или Bluetooth тонколона.
+  Изберете го преди свързване.
+- **Екран.** CarPlay е на цял екран. Бутонът с колата в CarPlay връща към работния плот, „Отвори CarPlay“ в
+  прозореца на DiPlay — обратно.
+- **Резолюция** (Настройки → Дисплей): за малък екран в кола 800 × 480 или 1024 × 600; на голям екран по-висока
+  резолюция дава по-рязка картина.
+- **USB кабел:** кабел за данни, отключен iPhone, „Доверие“, после „Свързване с USB“.
+
+Обновяване до по-нова версия (например v2): в папката `Linux-Carplay` пуснете
+`git fetch --tags && git checkout v2 && git submodule update --init --depth 1 && make deb` и инсталирайте
+пакета с командата, която `make deb` печата накрая.
+
+Премахване: `sudo apt remove diplay` (`sudo apt purge diplay` трие и сдвояването в `/var/lib/diplay`).
+
+Ако нещо не работи: Настройки → Диагностика → отчет, или файла `/run/diplay/diplay.log`.
 
 ## Състояние
 
@@ -21,39 +81,15 @@ Bonroad 7" Linux медия (платка SY-9010-V2.2, Audi A4 B7). Код на
 | iAP2 link слой, идентификация, MFi, абонаменти | `Iap2LinkEngine`, `Iap2IdentificationClient`, `Iap2MfiAuthenticationClient` | `src/iap2.c` | готово, тествано |
 | Безжична настройка: Wi-Fi данни (0x5703), старт на сесия (0x4301) | `Iap2WirelessControlClient` | `src/iap2.c` | готово, тествано |
 | iAP2 тунел вътре в AirPlay (поток 130) | `IapTunnel`, `AirPlayIapTunnelStream` | `src/airplay.c` | готово, тествано |
-| Bluetooth RFCOMM към iPhone (BlueZ) | `BluetoothRfcommDuplexStream` | `src/bt.c` | написано, без тест (VM няма Bluetooth) |
+| Bluetooth RFCOMM към iPhone (BlueZ) | `BluetoothRfcommDuplexStream` | `src/bt.c` | готово, тествано с iPhone; затваря се, щом CarPlay тръгне по Wi-Fi (`disableBluetooth`), както в DiPlay |
 | Bonjour: обявяване `_airplay._tcp`, намиране на iPhone, `/ctrl-int/1/connect` | `CarPlayBonjour` | `src/mdns.c` | обявяването работи; намирането не е тествано |
-| Wi-Fi точка за достъп (AIC8800DL) | `WirelessHotspotManager` | `scripts/hotspot.sh` | скрипт с hostapd, без тест |
+| Wi-Fi точка за достъп | `WirelessHotspotManager`, `WifiChannelRanker` | `packaging/diplay-helper` (wpa_supplicant + dnsmasq); `scripts/hotspot.sh` за медията (hostapd) | готово, тествано с iPhone: 5 GHz / 80 MHz, когато картата позволява, иначе 2.4 GHz |
 | Кабел USB: CarPlay режим, iAP2 в `com.apple.carkit.service`, AirPlay по NCM (IPv6) | `IphoneUsbHost`, `LockdownCarKitClient`, `Iap2WiredControlClient` | `src/usb.c`, `src/iap2.c` | написано, в процес на тест с iPhone |
 
-## Инсталиране като приложение (за нови потребители)
-
-На Ubuntu/Debian DiPlay се инсталира като нормално приложение: иконка в менюто, прозорец с бутони и
-настройки, без терминал и без ръчно пускане на услуги.
-
-```sh
-sudo apt install -y build-essential pkg-config libavcodec-dev libswscale-dev libswresample-dev libavutil-dev \
-    libasound2-dev libssl-dev libbluetooth-dev libimobiledevice-dev
-make deb                                   # прави diplay_<версия>_amd64.deb
-sudo apt install ./diplay_*.deb            # инсталира и всичко нужно (usbmuxd, GTK и т.н.)
-```
-
-После: менюто с приложения → **DiPlay**.
-
-- **Свързване с USB** — включете iPhone с кабел за данни, отключете го и натиснете „Доверие“.
-- **Свързване на телефона** — безжично: iPhone е сдвоен с компютъра по Bluetooth (веднъж, от бутона
-  „Настройки за Bluetooth“), а компютърът е в Wi-Fi мрежа с парола. iPhone влиза в същата мрежа.
-- Системата пита за паролата веднъж, в нормалния си прозорец; програмата сама пуска usbmuxd, превключва
-  iPhone в CarPlay и после връща всичко.
-- CarPlay се показва на цял екран на отделна конзола. Ctrl+Alt+F2 (или F1) връща работния плот;
-  „Спиране“ в прозореца го изключва.
-- **Настройки**: автоматично свързване при отваряне, отваряне при влизане, име на колата, резолюция,
-  кадри в секунда, десен волан, звуков изход, диагностичен отчет (преглед и запазване).
-
-Премахване: `sudo apt remove diplay` (`purge` трие и сдвояването в `/var/lib/diplay`). Командата `diplay`
-остава достъпна за напреднали, с опциите по-долу.
-
 ## Програмата
+
+Командата `diplay` (инсталира се с пакета) е за напреднали и за медии без работен плот.
+
 
 ```sh
 make                 # diplay, replay, fake_iphone и тестовете
