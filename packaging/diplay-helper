@@ -618,7 +618,7 @@ def main():
     if mode != "usb":
         scan_resume()  # a previous run that was killed
         sta = wifi_station()[0]
-        if iface != sta:  # not when the access point runs on the card itself: no station to keep quiet
+        if iface != sta and station_channel(sta)[0]:  # only a connected home Wi-Fi has scans to pause
             scan_pause(sta)
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             env=user_audio_env())

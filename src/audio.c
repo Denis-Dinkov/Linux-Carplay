@@ -107,7 +107,11 @@ static void *mixer_main(void *arg) {
             }
             a->head = (a->head + n) % a->cap;
             a->count -= n;
-            if (n < PERIOD) { a->playing = 0; a->underruns++; } /* ran dry: refill to the start level */
+            if (n < PERIOD) { /* ran dry: refill to the start level, 100 ms deeper each time, up to +500 ms (Wi-Fi bursts at the start) */
+                a->playing = 0;
+                a->underruns++;
+                if (a->start + RATE / 10 <= a->cap - RATE / 2) a->start += RATE / 10;
+            }
         }
         pthread_mutex_unlock(&mix.mu);
         for (int k = 0; k < PERIOD * 2; k++) out[k] = (int16_t)(acc[k] > 32767 ? 32767 : acc[k] < -32768 ? -32768 : acc[k]);
