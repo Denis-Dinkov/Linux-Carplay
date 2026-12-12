@@ -16,6 +16,11 @@ typedef struct {
     int wireless;             /* chooses the music buffer: 300 ms over Wi-Fi, 150 ms over USB */
     int right_hand_drive;
     const char *fbdev, *pcm, *state_dir;
+    const char *mic;
+    const uint8_t *oem_icon;  /* car button in CarPlay's dock: square PNG, oem_icon_px wide; NULL: none */
+    size_t oem_icon_len;
+    int oem_icon_px;
+    const char *oem_label;          /* ALSA capture device for Siri and calls; NULL: no microphone offered */
     mfi *mfi;                 /* may be NULL: /auth-setup then fails and the iPhone refuses */
     const iap2_config *iap2;  /* runs iAP2 inside the AirPlay data stream (wireless); NULL drains it */
     ap_identity id;

@@ -3,6 +3,7 @@
  * with libavcodec instead of MediaCodec and the framebuffer instead of a SurfaceView. */
 #include "video.h"
 #include "pacer.h"
+#include "audio.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -169,6 +170,9 @@ done:
 /* A desktop (X/Wayland) covers /dev/fb0. While a screen stream runs, switch to a free text console so the
    desktop lets go of the display; switch back when the stream ends, so nothing stays black without CarPlay. */
 static int vt_ctl = -1, vt_tty = -1, vt_prev = -1;
+/* The car button in CarPlay's dock (requestUI) hides CarPlay and shows the desktop with the DiPlay window;
+   "Open CarPlay" (SIGUSR1 from the helper) shows it again. */
+static volatile int screen_hidden;
 
 static void vt_release(void) {
     if (vt_tty >= 0) {
@@ -178,6 +182,7 @@ static void vt_release(void) {
     }
     if (vt_ctl >= 0 && vt_prev > 0) ioctl(vt_ctl, VT_ACTIVATE, vt_prev);
     vt_prev = -1;
+    audio_console(0);
 }
 
 static void vt_signal(int sig) {
@@ -207,6 +212,7 @@ static void vt_take(void) {
     vt_prev = st.v_active;
     ioctl(vt_ctl, VT_ACTIVATE, n);
     ioctl(vt_ctl, VT_WAITACTIVE, n);
+    audio_console(1);
     /* Stay in KD_TEXT: only a text console makes the kernel scan out /dev/fb0 again after a desktop let go
        (KD_GRAPHICS left a real laptop black). Clear it and hide the cursor instead. */
     if (write(vt_tty, "\033[2J\033[H\033[?25l", 13) < 0) { /* nothing to undo */ }
@@ -214,6 +220,23 @@ static void vt_take(void) {
 }
 
 void video_release_screen(void) { vt_release(); }
+
+void video_hide(void) {
+    screen_hidden = 1;
+    vt_release();
+    fprintf(stderr, "screen: CarPlay hidden; the desktop is back\n");
+}
+
+static video *active; /* the open screen stream, for video_show */
+
+void video_show(void) {
+    screen_hidden = 0;
+    video *v = active;
+    if (!v) return;
+    vt_take();
+    if (v->request_keyframe) v->request_keyframe(v->ctx); /* a still CarPlay screen sends no frame by itself */
+    fprintf(stderr, "screen: CarPlay shown again\n");
+}
 
 static void *render_main(void *arg) {
     video *v = arg;
@@ -231,8 +254,10 @@ static void *render_main(void *arg) {
         int64_t now = mono_ns();
         int late = r.target <= now; /* no usable time, or left the decoder after its time: show at once */
         if (!late) sleep_until(r.target);
-        vt_take(); /* only once a picture exists: never a black console waiting for CarPlay */
-        blit(v, r.f);
+        if (!screen_hidden) {
+            vt_take(); /* only once a picture exists: never a black console waiting for CarPlay */
+            blit(v, r.f);
+        }
         av_frame_free(&r.f);
 
         pthread_mutex_lock(&v->mu);
@@ -278,6 +303,7 @@ video *video_open(const char *fbdev, int fps, void (*request_keyframe)(void *), 
     v->stats_at = mono_ns();
     pthread_create(&v->dec_thread, NULL, decode_main, v);
     pthread_create(&v->ren_thread, NULL, render_main, v);
+    active = v;
     return v;
 fail:
     avcodec_free_context(&v->dec);
@@ -320,6 +346,7 @@ void video_frame(video *v, const uint8_t *annexb, size_t len, int64_t sender, in
 
 void video_close(video *v) {
     if (!v) return;
+    if (active == v) active = NULL;
     pthread_mutex_lock(&v->mu);
     v->stop = 1;
     pthread_cond_broadcast(&v->in_cv);

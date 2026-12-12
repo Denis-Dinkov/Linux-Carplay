@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>DiPlay for Linux</vendor>
+  <action id="io.github.DenisDinkov.DiPlay.run">
+    <description>Start CarPlay</description>
+    <description xml:lang="bg">Стартиране на CarPlay</description>
+    <message>DiPlay needs administrator rights to switch the iPhone to CarPlay and use the screen</message>
+    <message xml:lang="bg">DiPlay иска администраторски права, за да превключи iPhone в CarPlay и да ползва екрана</message>
+    <icon_name>io.github.DenisDinkov.DiPlay</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/diplay/diplay-helper</annotate>
+  </action>
+</policyconfig>

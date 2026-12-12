@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=DiPlay
+GenericName=CarPlay receiver
+GenericName[bg]=CarPlay приемник
+Comment=Use your iPhone's CarPlay on this computer, wired or wireless
+Comment[bg]=CarPlay от iPhone на този компютър, с кабел или безжично
+Exec=diplay-app
+Icon=io.github.DenisDinkov.DiPlay
+Terminal=false
+Categories=Utility;AudioVideo;
+Keywords=CarPlay;iPhone;car;head unit;
+StartupNotify=true

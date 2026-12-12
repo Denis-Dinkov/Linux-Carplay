@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #define RATE 48000
 #define PERIOD 480       /* 10 ms */
@@ -35,10 +36,52 @@ static struct {
     pthread_t th;
     snd_pcm_t *pcm;
     int running, xruns;
+    char device[64];   /* the desktop device (PipeWire's "default") */
+    int on_console;    /* the device in use is the console one */
     audio *in[MAX_INPUTS];
 } mix = {.mu = PTHREAD_MUTEX_INITIALIZER};
 /* Serialises opening and closing, so a stream opened while the last one closes gets a running mixer. */
 static pthread_mutex_t life = PTHREAD_MUTEX_INITIALIZER;
+
+/* While CarPlay owns a text console the desktop session is inactive: logind takes the sound card from the
+   session and PipeWire plays into nothing. Then the mixer (and a new microphone) use the card directly. */
+static volatile int console_wanted;
+static const char *console_device = "sysdefault";
+
+void audio_set_console_device(const char *device) { if (device && *device) console_device = device; }
+void audio_console(int on) { console_wanted = on; }
+const char *audio_capture_device(const char *desktop) { return console_wanted ? console_device : desktop; }
+
+static snd_pcm_t *open_playback(const char *device) {
+    snd_pcm_t *pcm;
+    int err = snd_pcm_open(&pcm, device, SND_PCM_STREAM_PLAYBACK, 0);
+    if (err < 0) { fprintf(stderr, "audio: open %s: %s\n", device, snd_strerror(err)); return NULL; }
+    /* Short hardware buffer: the jitter buffers live in the per-stream rings. */
+    if ((err = snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, RATE, 1, 100000)) < 0) {
+        fprintf(stderr, "audio: %s: %s\n", device, snd_strerror(err));
+        snd_pcm_close(pcm);
+        return NULL;
+    }
+    return pcm;
+}
+
+/* Mixer thread only: follow console_wanted. The session hands the card over within a moment, so a busy card is
+   tried again on the next periods rather than given up. */
+static void follow_console(void) {
+    static int tries;
+    int want = console_wanted;
+    if (want == mix.on_console) { tries = 0; return; }
+    if (want && tries && tries % 25) { tries++; return; } /* retry about every half second */
+    snd_pcm_t *next = open_playback(want ? console_device : mix.device);
+    if (!next && want) { tries++; return; } /* keep the desktop device meanwhile */
+    if (!next) return;
+    if (mix.pcm) snd_pcm_close(mix.pcm);
+    mix.pcm = next;
+    mix.on_console = want;
+    tries = 0;
+    fprintf(stderr, "audio: playing on %s (%s)\n", want ? console_device : mix.device,
+            want ? "CarPlay console: the desktop session has no sound card" : "desktop");
+}
 
 static void *mixer_main(void *arg) {
     (void)arg;
@@ -68,6 +111,8 @@ static void *mixer_main(void *arg) {
         }
         pthread_mutex_unlock(&mix.mu);
         for (int k = 0; k < PERIOD * 2; k++) out[k] = (int16_t)(acc[k] > 32767 ? 32767 : acc[k] < -32768 ? -32768 : acc[k]);
+        follow_console();
+        if (!mix.pcm) { usleep(PERIOD * 1000000 / RATE); continue; }
         /* The blocking write paces the mixer on the sound card's clock. */
         for (snd_pcm_uframes_t done = 0; done < PERIOD;) {
             snd_pcm_sframes_t r = snd_pcm_writei(mix.pcm, out + done * 2, PERIOD - done);
@@ -80,15 +125,13 @@ static void *mixer_main(void *arg) {
 }
 
 static int mixer_open(const char *device) {
-    int err = snd_pcm_open(&mix.pcm, device, SND_PCM_STREAM_PLAYBACK, 0);
-    if (err < 0) { fprintf(stderr, "audio: open %s: %s\n", device, snd_strerror(err)); return -1; }
-    /* Short hardware buffer: the jitter buffers live in the per-stream rings. */
-    if ((err = snd_pcm_set_params(mix.pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, RATE, 1, 100000)) < 0) {
-        fprintf(stderr, "audio: %s: %s\n", device, snd_strerror(err));
-        snd_pcm_close(mix.pcm);
-        mix.pcm = NULL;
-        return -1;
+    snprintf(mix.device, sizeof mix.device, "%s", device);
+    mix.on_console = console_wanted;
+    if (!(mix.pcm = open_playback(mix.on_console ? console_device : device)) && mix.on_console) {
+        mix.on_console = 0;
+        mix.pcm = open_playback(device);
     }
+    if (!mix.pcm) return -1;
     mix.running = 1;
     pthread_create(&mix.th, NULL, mixer_main, NULL);
     fprintf(stderr, "audio: mixer on %s, 48000 Hz stereo\n", device);
@@ -204,13 +247,16 @@ void audio_close(audio *a) {
         if (mix.in[i] == a) mix.in[i] = NULL;
         else if (mix.in[i]) last = 0;
     }
-    if (last && mix.pcm) mix.running = 0;
+    int stop = last && mix.running;
+    if (stop) mix.running = 0;
     pthread_mutex_unlock(&mix.mu);
-    if (last && mix.pcm) { /* the last stream releases the sound card */
+    if (stop) { /* the last stream releases the sound card */
         pthread_join(mix.th, NULL);
-        snd_pcm_drain(mix.pcm);
-        snd_pcm_close(mix.pcm);
-        mix.pcm = NULL;
+        if (mix.pcm) {
+            snd_pcm_drain(mix.pcm);
+            snd_pcm_close(mix.pcm);
+            mix.pcm = NULL;
+        }
     }
     pthread_mutex_unlock(&life);
     free(a->ring);

@@ -28,7 +28,7 @@ endif
 
 all: diplay replay fake_iphone test_pacer test_proto
 
-diplay: src/main.c src/airplay.c src/mdns.c src/touch.c src/video.c src/audio.c src/pacer.c src/usb.c src/wifi.c $(PROTO) $(IAP2) $(BT_SRC)
+diplay: src/main.c src/airplay.c src/mdns.c src/touch.c src/video.c src/audio.c src/pacer.c src/usb.c src/wifi.c src/mic.c $(PROTO) $(IAP2) $(BT_SRC)
 	$(CC) $(CFLAGS) $^ -o $@ $(MEDIA) $(SSL) $(BT_FLAGS) $(IMD_FLAGS) -lpthread -lm
 	$(MAKE) usbmuxd_carplay.so
 
@@ -52,7 +52,11 @@ test: test_pacer test_proto
 	./test_pacer
 	./test_proto
 
+# The installable app: diplay_<version>_<arch>.deb (menu entry, window, settings). sudo apt install ./diplay_*.deb
+deb:
+	packaging/build-deb.sh
+
 clean:
 	rm -f diplay usbmuxd_carplay.so replay fake_iphone test_pacer test_proto
 
-.PHONY: all test clean
+.PHONY: all test clean deb

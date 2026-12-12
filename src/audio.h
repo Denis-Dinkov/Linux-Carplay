@@ -13,4 +13,10 @@ audio *audio_open(const char *device, int rate, int channels, int start_ms); /* 
 void audio_packet(audio *a, uint16_t seq, const int16_t *pcm, int frames);
 void audio_close(audio *a);
 
+/* CarPlay on its own console: play (and record) on this ALSA device instead of the desktop one, because the
+   inactive desktop session loses the sound card. Default "sysdefault" (the card itself, not PipeWire). */
+void audio_set_console_device(const char *device);
+void audio_console(int on);
+const char *audio_capture_device(const char *desktop);
+
 #endif

@@ -26,6 +26,33 @@ Bonroad 7" Linux медия (платка SY-9010-V2.2, Audi A4 B7). Код на
 | Wi-Fi точка за достъп (AIC8800DL) | `WirelessHotspotManager` | `scripts/hotspot.sh` | скрипт с hostapd, без тест |
 | Кабел USB: CarPlay режим, iAP2 в `com.apple.carkit.service`, AirPlay по NCM (IPv6) | `IphoneUsbHost`, `LockdownCarKitClient`, `Iap2WiredControlClient` | `src/usb.c`, `src/iap2.c` | написано, в процес на тест с iPhone |
 
+## Инсталиране като приложение (за нови потребители)
+
+На Ubuntu/Debian DiPlay се инсталира като нормално приложение: иконка в менюто, прозорец с бутони и
+настройки, без терминал и без ръчно пускане на услуги.
+
+```sh
+sudo apt install -y build-essential pkg-config libavcodec-dev libswscale-dev libswresample-dev libavutil-dev \
+    libasound2-dev libssl-dev libbluetooth-dev libimobiledevice-dev
+make deb                                   # прави diplay_<версия>_amd64.deb
+sudo apt install ./diplay_*.deb            # инсталира и всичко нужно (usbmuxd, GTK и т.н.)
+```
+
+После: менюто с приложения → **DiPlay**.
+
+- **Свързване с USB** — включете iPhone с кабел за данни, отключете го и натиснете „Доверие“.
+- **Свързване на телефона** — безжично: iPhone е сдвоен с компютъра по Bluetooth (веднъж, от бутона
+  „Настройки за Bluetooth“), а компютърът е в Wi-Fi мрежа с парола. iPhone влиза в същата мрежа.
+- Системата пита за паролата веднъж, в нормалния си прозорец; програмата сама пуска usbmuxd, превключва
+  iPhone в CarPlay и после връща всичко.
+- CarPlay се показва на цял екран на отделна конзола. Ctrl+Alt+F2 (или F1) връща работния плот;
+  „Спиране“ в прозореца го изключва.
+- **Настройки**: автоматично свързване при отваряне, отваряне при влизане, име на колата, резолюция,
+  кадри в секунда, десен волан, звуков изход, диагностичен отчет (преглед и запазване).
+
+Премахване: `sudo apt remove diplay` (`purge` трие и сдвояването в `/var/lib/diplay`). Командата `diplay`
+остава достъпна за напреднали, с опциите по-долу.
+
 ## Програмата
 
 ```sh

@@ -19,6 +19,9 @@ void video_close(video *v);
 /* Gives the display back to the console/desktop that was active before CarPlay (e.g. the iPhone was
  * unplugged while the AirPlay session has not noticed yet); the next frame takes it again. */
 void video_release_screen(void);
+/* The car button in CarPlay (requestUI): back to the desktop until video_show (from "Open CarPlay"). */
+void video_hide(void);
+void video_show(void);
 
 
 #endif

@@ -1,0 +1,576 @@
+#!/usr/bin/python3 -I
+"""Root side of the DiPlay app: started by pkexec, runs diplay with options checked here.
+
+The window (diplay-app) runs as the user and cannot pass arbitrary arguments to a root program, so every
+option is matched against a fixed pattern. diplay stops when this helper's stdin closes (the window
+pressed Stop or went away), so no second password prompt is needed to stop it.
+
+Modes, as in DiPlay:
+  usb      wired CarPlay (diplay -u)
+  hotspot  wireless over DiPlay's own Wi-Fi network ("Built-in hotspot", DiPlay's default): a second,
+           virtual access-point interface beside the normal Wi-Fi, run by NetworkManager, WPA2, with its own
+           name and password. The iPhone gets both over Bluetooth (iAP2 0x5703) and joins it directly.
+  wifi     wireless over the Wi-Fi this computer is already on ("Existing Wi-Fi / Same LAN", diplay -a)
+
+Everything is also written to /run/diplay/diplay.log (readable by the user) for diagnostics.
+"""
+import json
+import os
+import re
+import secrets
+import signal
+import string
+import subprocess
+import sys
+import threading
+import time
+
+LIB = "/usr/lib/diplay"
+MFI = "/usr/share/diplay/mfi"
+STATE = "/var/lib/diplay"
+LOGDIR = "/run/diplay"
+AP_IF = "diplayap"
+AP_CON = "diplay-hotspot"
+AP_ADDR = "192.168.77.1"
+P2P_ADDR = "192.168.78.1"
+WPA_DIR = "/run/wpa_supplicant"  # NetworkManager's wpa_supplicant (-O DIR=/run/wpa_supplicant)
+
+PATTERNS = {
+    "--mode": r"usb|wifi|hotspot|p2p",
+    "--channel": r"auto|auto5|auto2|[1-9]|1[01]|36|40|44|48|149|153|157|161|165",
+    "--name": r"[A-Za-z0-9 ._-]{1,32}",
+    "--size": r"[0-9]{3,4}x[0-9]{3,4}",
+    "--fps": r"30|60",
+    "--pcm": r"[A-Za-z0-9:,=_.-]{1,64}",
+    "--rhd": r"0|1",
+    "--phone": r"[0-9A-F]{2}(:[0-9A-F]{2}){5}",
+    "--charge": r"2400|1500|1000|500",
+    "--keep": r"0|1",
+}
+
+log_file = None
+
+
+def log(msg):
+    line = msg if msg.endswith("\n") else msg + "\n"
+    if log_file:
+        log_file.write(time.strftime("%H:%M:%S ") + line)
+        log_file.flush()
+    try:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    except (BrokenPipeError, OSError):
+        pass  # the window went away; the file keeps the log
+
+
+def fail(msg):
+    log("helper: " + msg)
+    sys.exit(2)
+
+
+def parse(argv):
+    opts = {"--name": "DiPlay", "--size": "1024x600", "--fps": "60", "--pcm": "default", "--rhd": "0"}
+    if len(argv) % 2:
+        fail("options come in pairs")
+    for key, value in zip(argv[0::2], argv[1::2]):
+        if key not in PATTERNS or not re.fullmatch(PATTERNS[key], value):
+            fail("bad option %s" % key)
+        opts[key] = value
+    if "--mode" not in opts:
+        fail("--mode usb|hotspot|wifi is required")
+    w, h = (int(x) for x in opts["--size"].split("x"))
+    if not (320 <= w <= 3840 and 240 <= h <= 2160):
+        fail("bad --size")
+    return opts
+
+
+def run(*cmd, check=False):
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if check and r.returncode:
+        raise RuntimeError("%s: %s" % (" ".join(cmd[:3]), r.stdout.strip()))
+    return r
+
+
+# ------------------------------------------------------------------------------------------- hotspot
+def hotspot_credentials():
+    """Fixed per machine, like the car's hotspot: the iPhone remembers it and rejoins at once next time."""
+    path = os.path.join(STATE, "hotspot.json")
+    try:
+        with open(path) as f:
+            c = json.load(f)
+        if re.fullmatch(r"DiPlay-[0-9A-F]{4}", c["ssid"]) and re.fullmatch(r"[A-Za-z0-9]{16}", c["psk"]):
+            return c["ssid"], c["psk"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    alphabet = string.ascii_letters + string.digits
+    c = {"ssid": "DiPlay-%04X" % secrets.randbelow(0x10000), "psk": "".join(secrets.choice(alphabet) for _ in range(16))}
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(c, f)
+    return c["ssid"], c["psk"]
+
+
+def wifi_station():
+    """(interface, phy) of the Wi-Fi card; the station interface is the one that is not ours."""
+    for name in sorted(os.listdir("/sys/class/net")):
+        if name == AP_IF or name.startswith("p2p-") or not os.path.isdir("/sys/class/net/%s/wireless" % name):
+            continue
+        try:
+            with open("/sys/class/net/%s/phy80211/name" % name) as f:
+                return name, f.read().strip()
+        except OSError:
+            continue
+    return None, None
+
+
+def station_channel(iface):
+    """Channel and band the normal Wi-Fi is on; 0 when not connected."""
+    out = run("iw", "dev", iface, "link").stdout
+    m = re.search(r"freq:\s*([0-9]+)", out)
+    if not m:
+        return 0, None
+    mhz = int(float(m.group(1)))
+    if 2412 <= mhz <= 2472:
+        return (mhz - 2407) // 5, "bg"
+    if mhz == 2484:
+        return 14, "bg"
+    if 5160 <= mhz <= 5895:
+        return (mhz - 5000) // 5, "a"
+    return 0, None
+
+
+def local_mac(iface):
+    with open("/sys/class/net/%s/address" % iface) as f:
+        b = [int(x, 16) for x in f.read().strip().split(":")]
+    b[0] = (b[0] | 0x02) & 0xFE  # locally administered, unicast
+    b[5] ^= 0x5A
+    return ":".join("%02x" % x for x in b)
+
+
+def kill_pidfile(path):
+    try:
+        with open(path) as f:
+            os.kill(int(f.read().strip()), signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def hotspot_down():
+    radio_restore()
+    p2p_down()
+    kill_pidfile(os.path.join(LOGDIR, "dnsmasq.pid"))
+    kill_pidfile(os.path.join(LOGDIR, "wpa.pid"))
+    run("nmcli", "connection", "down", AP_CON)
+    run("nmcli", "connection", "delete", AP_CON)
+    if os.path.exists("/sys/class/net/" + AP_IF):
+        time.sleep(0.3)
+        run("iw", "dev", AP_IF, "del")
+
+
+def ap_wpa_supplicant(iface, ssid, psk, mhz):
+    """Access point on our own interface, run by wpa_supplicant (NetworkManager does not take a virtual
+    interface it did not create); addresses by dnsmasq. No gateway is handed out, so the iPhone keeps
+    mobile data for the internet and uses this network for CarPlay only, as on a car's hotspot."""
+    conf = os.path.join(LOGDIR, "wpa.conf")
+    esc = lambda v: v.replace("\\", "\\\\").replace('"', '\\"')
+    fd = os.open(conf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write('network={\n ssid="%s"\n mode=2\n frequency=%d\n key_mgmt=WPA-PSK\n proto=RSN\n'
+                ' pairwise=CCMP\n group=CCMP\n psk="%s"\n}\n' % (esc(ssid), mhz, esc(psk)))
+    run("ip", "link", "set", iface, "up")
+    wlog = os.path.join(LOGDIR, "wpa.log")
+    for attempt in (1, 2):
+        r = run("wpa_supplicant", "-B", "-i", iface, "-D", "nl80211", "-c", conf, "-P", os.path.join(LOGDIR, "wpa.pid"),
+                "-f", wlog)
+        if not r.returncode:
+            break
+        try:
+            tail = " | ".join(open(wlog).read().strip().splitlines()[-4:])
+        except OSError:
+            tail = ""
+        log("hotspot: wpa_supplicant failed (attempt %d): %s %s" % (attempt, r.stdout.strip(), tail))
+        kill_pidfile(os.path.join(LOGDIR, "wpa.pid"))
+        run("ip", "link", "set", iface, "down")
+        time.sleep(0.5)
+        run("ip", "link", "set", iface, "up")
+    else:
+        raise RuntimeError("wpa_supplicant could not start the access point")
+    for _ in range(60):  # AP mode is up once the interface reports type AP with our SSID
+        info = run("iw", "dev", iface, "info").stdout
+        if "type AP" in info and ssid in info:
+            break
+        time.sleep(0.25)
+    else:
+        try:
+            tail = open(os.path.join(LOGDIR, "wpa.log")).read().strip().splitlines()[-3:]
+        except OSError:
+            tail = []
+        raise RuntimeError("access point did not come up (%s)" % " | ".join(tail))
+    dhcp_up(iface, AP_ADDR)
+
+
+def dhcp_up(iface, addr):
+    """Addresses for the iPhone by dnsmasq; no gateway, so it keeps mobile data for the internet."""
+    net = addr.rsplit(".", 1)[0]
+    run("ip", "addr", "flush", "dev", iface)
+    run("ip", "addr", "add", addr + "/24", "dev", iface)
+    run("ip", "link", "set", iface, "up")
+    r = run("dnsmasq", "--conf-file=/dev/null", "--interface=" + iface, "--bind-interfaces", "--except-interface=lo",
+            "--port=0", "--dhcp-range=%s.10,%s.50,255.255.255.0,12h" % (net, net), "--dhcp-option=3",
+            "--dhcp-option=6", "--dhcp-leasefile=" + os.path.join(LOGDIR, "leases"),
+            "--pid-file=" + os.path.join(LOGDIR, "dnsmasq.pid"), "--log-dhcp", "--log-facility=" + os.path.join(LOGDIR, "dnsmasq.log"))
+    if r.returncode:
+        raise RuntimeError("dnsmasq: " + r.stdout.strip())
+
+
+def ap_networkmanager(iface, ssid, psk, channel, band):
+    """Fallback on the card's own interface, which NetworkManager does manage (the normal Wi-Fi pauses)."""
+    run("nmcli", "connection", "add", "type", "wifi", "ifname", iface, "con-name", AP_CON, "autoconnect", "no",
+        "ssid", ssid, "802-11-wireless.mode", "ap", "802-11-wireless.band", band,
+        "802-11-wireless.channel", str(channel), "802-11-wireless.powersave", "2",
+        "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.proto", "rsn", "wifi-sec.pairwise", "ccmp",
+        "wifi-sec.group", "ccmp", "wifi-sec.psk", psk,
+        "ipv4.method", "shared", "ipv4.addresses", AP_ADDR + "/24", "ipv6.method", "link-local", check=True)
+    r = run("nmcli", "--wait", "20", "connection", "up", AP_CON)
+    if r.returncode:
+        lines = r.stdout.strip().splitlines()
+        raise RuntimeError("NetworkManager hotspot did not start" + (": " + lines[-1] if lines else ""))
+    for _ in range(40):
+        if AP_ADDR in run("ip", "-4", "addr", "show", iface).stdout:
+            break
+        time.sleep(0.25)
+
+
+def radio_awake(*ifaces):
+    """Wi-Fi power save lets the radio sleep between beacons; the access point beside the station then drops and
+    delays CarPlay's audio and video packets. Keep the radio awake while DiPlay's network is up (restored by
+    radio_restore when it goes down)."""
+    state = os.path.join(LOGDIR, "powersave")
+    for iface in ifaces:
+        if not iface or not os.path.exists("/sys/class/net/" + iface):
+            continue
+        if "Power save: on" in run("iw", "dev", iface, "get", "power_save").stdout:
+            with open(state, "a") as f:
+                f.write(iface + "\n")
+        run("iw", "dev", iface, "set", "power_save", "off")
+
+
+def radio_restore():
+    state = os.path.join(LOGDIR, "powersave")
+    try:
+        with open(state) as f:
+            for iface in set(f.read().split()):
+                run("iw", "dev", iface, "set", "power_save", "on")
+        os.remove(state)
+    except OSError:
+        pass
+
+
+def pid_alive(name):
+    try:
+        with open(os.path.join(LOGDIR, name)) as f:
+            os.kill(int(f.read().strip()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def network_alive(iface, kind, ssid, channel=None):
+    """The network a previous connection left on ("Keep the hotspot on"): same name, same channel, still
+    serving addresses. Reusing it skips the seconds an access point needs to start."""
+    if not iface or not os.path.exists("/sys/class/net/" + iface) or not pid_alive("dnsmasq.pid"):
+        return None
+    info = run("iw", "dev", iface, "info").stdout
+    m = re.search(r"channel ([0-9]+)", info)
+    if ("type " + kind) not in info or ("ssid " + ssid) not in info or not m:
+        return None
+    if channel and int(m.group(1)) != channel:
+        return None
+    return int(m.group(1))
+
+
+def hotspot_up():
+    """Returns (interface, ssid, psk, channel). Beside the normal Wi-Fi when the card allows it (Intel AX2xx:
+    one access point plus the station, on the station's channel); else on the card itself, which leaves
+    the normal Wi-Fi while CarPlay runs and comes back after."""
+    sta, phy = wifi_station()
+    if not sta:
+        raise RuntimeError("no Wi-Fi card")
+    ssid, psk = hotspot_credentials()
+    channel, band = station_channel(sta)
+    if not channel:
+        channel, band = 6, "bg"  # 5 GHz needs a station already there on most laptop cards (no-IR)
+    if pid_alive("wpa.pid") and network_alive(AP_IF, "AP", ssid, channel):
+        radio_awake(AP_IF, sta)
+        log("hotspot: '%s' still up on %s, channel %d (kept from the last connection)" % (ssid, AP_IF, channel))
+        return AP_IF, ssid, psk, channel
+    hotspot_down()
+    mhz = 2407 + 5 * channel if band == "bg" else 5000 + 5 * channel
+    iface, err = AP_IF, None
+    if run("iw", "phy", phy, "interface", "add", AP_IF, "type", "__ap").returncode == 0:
+        run("nmcli", "device", "set", AP_IF, "managed", "no")
+        run("ip", "link", "set", AP_IF, "address", local_mac(sta))
+        log("hotspot: access point %s beside %s on channel %d" % (AP_IF, sta, channel))
+        try:
+            ap_wpa_supplicant(AP_IF, ssid, psk, mhz)
+        except RuntimeError as e:
+            err = str(e)
+            log("hotspot: %s" % err)
+            hotspot_down()
+    else:
+        err = "the card cannot add an access point beside %s" % sta
+    if err:
+        iface = sta
+        log("hotspot: using %s itself (the normal Wi-Fi pauses while CarPlay runs)" % sta)
+        if run("nmcli", "-v").returncode:
+            raise RuntimeError(err)
+        try:
+            ap_networkmanager(sta, ssid, psk, channel, band)
+        except RuntimeError as e:
+            hotspot_down()
+            raise RuntimeError("%s; %s" % (err, e))
+    radio_awake(iface, sta)
+    log("hotspot: '%s' up on %s, channel %d (%s GHz), %s" % (ssid, iface, channel, "2.4" if band == "bg" else "5", AP_ADDR))
+    return iface, ssid, psk, channel
+
+
+def user_audio_env():
+    """diplay runs as root, but the sound server (PipeWire/PulseAudio) belongs to the user who pressed Connect:
+    point ALSA's default device (pipewire/pulse plugins) at that user's session, or root gets no sound and no
+    microphone."""
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
+    uid = os.environ.get("PKEXEC_UID", "")
+    if uid.isdigit():
+        run_dir = "/run/user/%s" % uid
+        if os.path.isdir(run_dir):
+            env.update(XDG_RUNTIME_DIR=run_dir, PIPEWIRE_RUNTIME_DIR=run_dir)
+            if os.path.exists(run_dir + "/pulse/native"):
+                env["PULSE_SERVER"] = "unix:%s/pulse/native" % run_dir
+            log("helper: sound through the session of user %s" % uid)
+    return env
+
+
+# ------------------------------------------------------------------------------------------- Wi-Fi Direct
+# DiPlay's WifiP2pGroupManager: a temporary Wi-Fi Direct group owner, preferring 5 GHz, that the iPhone joins as a
+# legacy (WPA2) client. Unlike the access point, a P2P group may run on a different channel than the normal Wi-Fi
+# (Intel AX2xx: managed + P2P-GO on up to two channels), so it can avoid a crowded home channel.
+
+def wpa(*args, iface=None):
+    cmd = ["wpa_cli", "-p", WPA_DIR] + (["-i", iface] if iface else []) + list(args)
+    return run(*cmd).stdout.strip()
+
+
+def p2p_device():
+    """The P2P management interface NetworkManager's wpa_supplicant created (p2p-dev-<wifi>)."""
+    try:
+        for name in sorted(os.listdir(WPA_DIR)):
+            if name.startswith("p2p-dev-"):
+                return name
+    except OSError:
+        pass
+    return None
+
+
+def p2p_credentials():
+    """DiPlay's naming: DIRECT-dp<12 hex of this machine>-<4 random>; the iPhone remembers it between drives."""
+    import hashlib
+    path = os.path.join(STATE, "p2p.json")
+    try:
+        with open(path) as f:
+            c = json.load(f)
+        if re.fullmatch(r"DIRECT-dp[0-9a-f]{12}-[A-Za-z0-9]{4}", c["ssid"]) and re.fullmatch(r"[A-Za-z0-9]{16}", c["psk"]):
+            return c["ssid"], c["psk"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        machine = open("/etc/machine-id").read().strip()
+    except OSError:
+        machine = secrets.token_hex(16)
+    prefix = "DIRECT-dp" + hashlib.sha256(("diplay:" + machine).encode()).hexdigest()[:12] + "-"
+    alphabet = string.ascii_letters + string.digits
+    c = {"ssid": prefix + "".join(secrets.choice(alphabet) for _ in range(4)),
+         "psk": "".join(secrets.choice(alphabet) for _ in range(16))}
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(c, f)
+    return c["ssid"], c["psk"]
+
+
+def quietest_24_channel(sta):
+    """DiPlay's WifiChannelRanker: of 1, 6 and 11, the fewest access points, then the weakest loudest one."""
+    out = run("iw", "dev", sta, "scan", "dump").stdout if sta else ""
+    seen = {1: [], 6: [], 11: []}
+    freq = None
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("freq:"):
+            mhz = int(float(line.split()[1]))
+            freq = (mhz - 2407) // 5 if 2412 <= mhz <= 2472 else None
+        elif line.startswith("signal:") and freq in seen:
+            seen[freq].append(float(line.split()[1]))
+    ranked = sorted(seen, key=lambda ch: (len(seen[ch]), max(seen[ch]) if seen[ch] else -999))
+    log("hotspot: 2.4 GHz access points seen: channel 1: %d, 6: %d, 11: %d" % tuple(len(seen[c]) for c in (1, 6, 11)))
+    return ranked[0]
+
+
+def p2p_group_iface():
+    for line in run("iw", "dev").stdout.splitlines():
+        m = re.match(r"\s*Interface (p2p-\S+)", line)
+        if m and not m.group(1).startswith("p2p-dev-"):
+            return m.group(1)
+    return None
+
+
+def p2p_down():
+    state = os.path.join(LOGDIR, "p2p.state")
+    try:
+        with open(state) as f:
+            dev, netid = f.read().split()
+    except (OSError, ValueError):
+        return
+    g = p2p_group_iface()
+    if g:
+        wpa("p2p_group_remove", g, iface=dev)
+    wpa("remove_network", netid, iface=dev)
+    os.remove(state)
+
+
+def p2p_up(choice):
+    """Returns (interface, ssid, psk, channel)."""
+    dev = p2p_device()
+    if not dev:
+        raise RuntimeError("no Wi-Fi Direct device (wpa_supplicant of NetworkManager without P2P)")
+    sta, _phy = wifi_station()
+    ssid, psk = p2p_credentials()
+    g = p2p_group_iface()
+    want = int(choice) if choice.isdigit() else None
+    ch = os.path.exists(os.path.join(LOGDIR, "p2p.state")) and network_alive(g, "P2P-GO", ssid, want)
+    if ch and (choice != "auto5" or ch > 14) and (choice != "auto2" or ch <= 14):
+        log("hotspot: Wi-Fi Direct group '%s' still up on %s, channel %d (kept from the last connection)" % (ssid, g, ch))
+        return g, ssid, psk, ch
+    hotspot_down()
+    if choice in ("auto", "auto5"):
+        tries = [36, 40, 44, 48, 149, 153, 157, 161]
+        if choice == "auto":
+            tries.append(0)  # 0: then the quietest 2.4 GHz channel
+    elif choice == "auto2":
+        tries = [0]
+    else:
+        tries = [int(choice)]
+    netid = wpa("add_network", iface=dev).splitlines()[-1]
+    if not netid.isdigit():
+        raise RuntimeError("wpa_supplicant refused a new network: " + netid)
+    with open(os.path.join(LOGDIR, "p2p.state"), "w") as f:
+        f.write("%s %s" % (dev, netid))
+    for key, value in (("ssid", '"%s"' % ssid), ("psk", '"%s"' % psk), ("mode", "3"), ("disabled", "2"),
+                       ("proto", "RSN"), ("key_mgmt", "WPA-PSK"), ("pairwise", "CCMP")):
+        if wpa("set_network", netid, key, value, iface=dev) != "OK":
+            raise RuntimeError("wpa_supplicant: set_network %s failed" % key)
+    for ch in tries:
+        if ch == 0:
+            ch = quietest_24_channel(sta)
+        mhz = 2407 + 5 * ch if ch <= 14 else 5000 + 5 * ch
+        r = wpa("p2p_group_add", "persistent=" + netid, "freq=%d" % mhz, "ht40", iface=dev)
+        if r != "OK":
+            log("hotspot: Wi-Fi Direct refused channel %d (%s)" % (ch, r))
+            continue
+        for _ in range(40):
+            g = p2p_group_iface()
+            if g and "type P2P-GO" in run("iw", "dev", g, "info").stdout:
+                break
+            time.sleep(0.25)
+        else:
+            g = None
+        if not g:
+            log("hotspot: Wi-Fi Direct group did not come up on channel %d" % ch)
+            continue
+        info = run("iw", "dev", g, "info").stdout
+        m = re.search(r"channel ([0-9]+)", info)
+        actual = int(m.group(1)) if m else ch
+        run("nmcli", "device", "set", g, "managed", "no")
+        dhcp_up(g, P2P_ADDR)
+        radio_awake(g, sta)
+        log("hotspot: Wi-Fi Direct group '%s' up on %s, channel %d (%s GHz), %s" %
+            (ssid, g, actual, "5" if actual > 14 else "2.4", P2P_ADDR))
+        return g, ssid, psk, actual
+    p2p_down()
+    raise RuntimeError("Wi-Fi Direct could not start on any channel; choose Auto · 2.4 GHz or the built-in hotspot")
+
+
+# ------------------------------------------------------------------------------------------- main
+def main():
+    global log_file
+    if os.geteuid() != 0:
+        fail("must run as root (pkexec)")
+    os.makedirs(LOGDIR, mode=0o755, exist_ok=True)
+    log_file = open(os.path.join(LOGDIR, "diplay.log"), "w")
+    os.chmod(os.path.join(LOGDIR, "diplay.log"), 0o644)
+    opts = parse(sys.argv[1:])
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    w, h = opts["--size"].split("x")
+    cmd = [LIB + "/diplay", "-m", "local:" + MFI, "-s", STATE, "-n", opts["--name"],
+           "-W", w, "-H", h, "-f", opts["--fps"], "-p", opts["--pcm"]]
+    if opts["--rhd"] == "1":
+        cmd.append("-r")
+    if "--phone" in opts and opts["--mode"] != "usb":
+        cmd += ["-B", opts["--phone"]]  # "Choose iPhone"
+    if "--charge" in opts:
+        cmd += ["-c", opts["--charge"]]
+    mode = opts["--mode"]
+    iface = None
+    if mode == "usb":
+        cmd.append("-u")
+        run("systemctl", "start", "usbmuxd")
+    elif mode == "wifi":
+        cmd.append("-a")  # the Wi-Fi this computer is on + the iPhone paired over Bluetooth
+    else:
+        try:
+            iface, ssid, psk, channel = p2p_up(opts.get("--channel", "auto")) if mode == "p2p" else hotspot_up()
+        except RuntimeError as e:
+            fail("hotspot: %s" % e)
+        cmd += ["-w", iface, "-S", ssid, "-K", psk, "-C", str(channel)]
+    log("helper: " + " ".join("<hidden>" if i and cmd[i - 1] == "-K" else a for i, a in enumerate(cmd)))
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=user_audio_env())
+
+    def stop(*_):
+        if proc.poll() is None:
+            proc.terminate()  # diplay gives the console back to the desktop on SIGTERM
+
+    console = {}
+
+    def watch_stdin():
+        """Lines from the window: "open" shows CarPlay again ("Open CarPlay"); end of input stops it."""
+        try:
+            for line in sys.stdin.buffer:
+                if line.strip() == b"open" and proc.poll() is None:
+                    os.kill(proc.pid, signal.SIGUSR1)  # diplay takes its console back and asks for a fresh frame
+        except OSError:
+            pass
+        stop()
+
+    threading.Thread(target=watch_stdin, daemon=True).start()
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, stop)
+    for raw in iter(proc.stdout.readline, b""):
+        line = raw.decode("utf-8", "replace")
+        m = re.match(r"screen: CarPlay on console ([0-9]+)", line)
+        if m:
+            console["n"] = int(m.group(1))
+        log(line)
+    code = proc.wait()
+    if mode in ("hotspot", "p2p") and opts.get("--keep") == "1" and iface != wifi_station()[0]:
+        log("hotspot: kept on for the next connection")
+    elif mode in ("hotspot", "p2p"):
+        hotspot_down()
+        log("hotspot: stopped")
+    log("helper: diplay exited with code %d" % code)
+    sys.exit(code if code >= 0 else 0)
+
+
+if __name__ == "__main__":
+    main()

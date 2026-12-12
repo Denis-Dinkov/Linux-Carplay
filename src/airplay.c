@@ -1,4 +1,5 @@
 #include "airplay.h"
+#include "mic.h"
 #include "audio.h"
 #include "bplist.h"
 #include "crypto.h"
@@ -57,6 +58,12 @@ typedef struct {
     int started;
     uint32_t first_sample;
     int64_t origin_ns;
+    /* microphone uplink (DiPlay's MicrophoneStart): at the first downlink packet, or 500 ms after SETUP when the
+       iPhone asks for input but plays nothing (not for calls: their capture waits for the far end) */
+    int want_mic, mic_silent;
+    int64_t setup_ns;
+    mic_config mc;
+    mic *mic;
 } audio_stream;
 
 struct session {
@@ -598,6 +605,11 @@ static void *audio_main(void *arg) {
     while (!a->stop) {
         ssize_t n = recv(a->fd, wire, sizeof wire, 0);
         int64_t now = mono_ns();
+        if (a->want_mic && !a->mic && (n > 0 || (a->mic_silent && now - a->setup_ns >= 500000000LL))) {
+            if (n <= 0) LOG("airplay: microphone started without downlink audio type=%d audioType=%s", a->type, a->audio_type);
+            a->mic = mic_start(&a->mc);
+            a->want_mic = 0;
+        }
         if (n < 0) {
             if (errno != EAGAIN && errno != EINTR) break;
             if (out && now - last > 2 * SEC) { audio_close(out); out = NULL; } /* free the card for other streams */
@@ -628,6 +640,8 @@ static void audio_stop(audio_stream *a) {
     if (!a->used) return;
     a->stop = 1;
     pthread_join(a->th, NULL);
+    mic_stop(a->mic);
+    a->mic = NULL;
     close(a->fd);
     close(a->ctl_fd);
     a->used = 0;
@@ -638,6 +652,46 @@ static int stream_key(session *s, uint64_t conn, uint8_t key[32]) {
     char salt[64];
     snprintf(salt, sizeof salt, "DataStream-Salt%llu", (unsigned long long)conn);
     return shared ? hkdf_sha512(key, 32, shared, 32, salt, "DataStream-Output-Encryption-Key") : -1;
+}
+
+/* Calls and Siri always record; app audio ("default", e.g. a voice message) only when the iPhone asks for input:
+   an explicit input flag or, without one, an uplink dataPort (DiPlay's CarPlayMediaEngine.wantsMicrophone). */
+static int wants_mic(const char *atype, const pv *st) {
+    if (!strcasecmp(atype, "telephony") || !strcasecmp(atype, "speechRecognition")) return 1;
+    if (strcasecmp(atype, "default") && strcasecmp(atype, "compatibility")) return 0;
+    const pv *in = pv_get(st, "input");
+    if (in && (in->t == PV_BOOL || in->t == PV_INT)) return pv_int_or(in, 0) != 0;
+    int64_t port = pv_int_or(pv_get(st, "dataPort"), 0);
+    return port > 0 && port < 65536;
+}
+
+static void setup_mic(session *s, audio_stream *a, const pv *st, int64_t bits) {
+    const uint8_t *shared = pairing_shared(s->pair);
+    int64_t port = pv_int_or(pv_get(st, "dataPort"), 0);
+    if (!s->cfg->mic || a->type != 100 || !shared || port <= 0 || port > 65535 || !wants_mic(a->audio_type, st)) return;
+    mic_config *m = &a->mc;
+    memset(m, 0, sizeof *m);
+    char salt[64];
+    snprintf(salt, sizeof salt, "DataStream-Salt%llu", (unsigned long long)a->conn_id);
+    if (hkdf_sha512(m->key, 32, shared, 32, salt, "DataStream-Input-Encryption-Key")) return;
+    m->device = audio_capture_device(s->cfg->mic); /* the card itself while CarPlay owns the console */
+    m->opus = a->codec == C_OPUS;
+    m->rate = a->rate, m->channels = a->channels;
+    int64_t fpp = pv_int_or(pv_get(st, "framesPerPacket"), 0);
+    m->frame_ms = fpp > 0 ? (int)((fpp * 1000 + a->rate / 2) / a->rate) : mic_pcm_frame_ms(a->rate, a->channels);
+    if (m->frame_ms < 5) m->frame_ms = 5;
+    if (m->frame_ms > 60) m->frame_ms = 60;
+    m->clock_rate = m->opus ? (bits & 0x40000000 ? 48000 : bits & 0x20000000 ? 24000 : bits & 0x10000000 ? 16000 : 48000) : a->rate;
+    m->bitrate = bits & 0x40000000 ? 96000 : bits & 0x20000000 ? 64000 : 48000;
+    m->payload_type = a->type;
+    m->dst = s->peer;
+    m->dst.sin6_port = htons((uint16_t)port);
+    m->label = a->audio_type;
+    a->want_mic = 1;
+    a->mic_silent = strcasecmp(a->audio_type, "telephony") != 0;
+    a->setup_ns = mono_ns();
+    LOG("airplay: microphone for audioType=%s on uplink port %lld (%s)", a->audio_type, (long long)port,
+        m->opus ? "Opus" : "PCM");
 }
 
 static pv *setup_audio(session *s, int type, const pv *st) {
@@ -666,6 +720,7 @@ static pv *setup_audio(session *s, int type, const pv *st) {
     /* DiPlay's buffers: music outlasts Wi-Fi gaps; calls start a little later over Wi-Fi; prompts stay short. */
     int media = type == ST_MAIN_HIGH_AUDIO || !strcasecmp(atype, "media");
     a->start_ms = media ? (s->cfg->wireless ? 300 : 150) : !strcasecmp(atype, "telephony") && s->cfg->wireless ? 120 : 40;
+    setup_mic(s, a, st, bits);
     int dport = 0, cport = 0;
     if (stream_key(s, conn, a->key) || (a->fd = listen_any(SOCK_DGRAM, &dport)) < 0) return NULL;
     if ((a->ctl_fd = listen_any(SOCK_DGRAM, &cport)) < 0) { close(a->fd); return NULL; }
@@ -835,6 +890,18 @@ static pv *build_info(const ap_config *c) {
     pv_set(info, "deviceID", pv_str(c->device_id));
     pv_set(info, "bluetoothIDs", pv_add(pv_array(), pv_str(c->bt_mac)));
     pv_set(info, "name", pv_str(c->name));
+    /* The car button in CarPlay's dock (DiPlay: oemIcons, a square PNG of at most 192 pixels); tapping it sends
+       requestUI. */
+    if (c->oem_icon && c->oem_icon_len) {
+        pv_set(info, "oemIconVisible", pv_bool(1));
+        pv_set(info, "oemIconLabel", pv_str(c->oem_label ? c->oem_label : c->name));
+        pv *icon = pv_dict();
+        pv_set(icon, "imageData", pv_data(c->oem_icon, c->oem_icon_len));
+        pv_set(icon, "widthPixels", pv_int(c->oem_icon_px));
+        pv_set(icon, "heightPixels", pv_int(c->oem_icon_px));
+        pv_set(icon, "prerendered", pv_bool(1));
+        pv_set(info, "oemIcons", pv_add(pv_array(), icon));
+    }
     pv_set(info, "rightHandDrive", pv_bool(c->right_hand_drive));
     pv_set(info, "keepAliveLowPower", pv_bool(0));
     pv_set(info, "keepAliveSendStatsAsBody", pv_bool(0));
@@ -859,16 +926,18 @@ static pv *build_info(const ap_config *c) {
     }
     pv_set(info, "audioLatencies", lat);
 
-    /* 48 kHz entertainment; no microphone on this head unit, so no input formats are offered. */
+    /* 48 kHz entertainment; with a microphone, input formats as DiPlay's AirPlayInfoPlist.audioFormats: PCM mono
+       (plus Opus when it can be encoded) on the streams that record. */
     int pcm = 0x3fc | 0xc000, pcm_mono = 0x154 | 0x4000, opus = 0x70000000, aac = 0x800000;
+    int mic_on = c->mic != NULL, in_pcm = pcm_mono, in_wireless = pcm_mono | (mic_opus_available() ? opus : 0);
     pv *f = pv_array();
-    pv_add(f, fmt(100, "compatibility", pcm));
+    pv_add(f, mic_on ? pv_set(fmt(100, "compatibility", pcm), "audioInputFormats", pv_int(in_pcm)) : fmt(100, "compatibility", pcm));
     pv_add(f, fmt(101, "compatibility", pcm));
-    pv_add(f, fmt(100, "default", pcm | opus));
+    pv_add(f, mic_on ? pv_set(fmt(100, "default", pcm | opus), "audioInputFormats", pv_int(in_wireless)) : fmt(100, "default", pcm | opus));
     pv_add(f, fmt(100, "alert", pcm | opus));
     pv_add(f, fmt(100, "media", pcm));
-    pv_add(f, fmt(100, "telephony", pcm_mono | opus));
-    pv_add(f, fmt(100, "speechRecognition", pcm_mono | opus));
+    pv_add(f, mic_on ? pv_set(fmt(100, "telephony", pcm_mono | opus), "audioInputFormats", pv_int(in_wireless)) : fmt(100, "telephony", pcm_mono | opus));
+    pv_add(f, mic_on ? pv_set(fmt(100, "speechRecognition", pcm_mono | opus), "audioInputFormats", pv_int(in_wireless)) : fmt(100, "speechRecognition", pcm_mono | opus));
     pv_add(f, fmt(101, "default", pcm | opus));
     pv_add(f, fmt(102, "media", aac));
     pv_set(info, "audioFormats", f);
@@ -1069,7 +1138,10 @@ static void handle(session *s, const rtsp_req *r, bytes *out) {
         reply_plist(out, r, build_info(s->cfg));
     } else if (!strcmp(m, "POST") && ENDS("/command")) {
         pv *body = bplist_decode(r->body, r->blen);
-        LOG("airplay: command %s", pv_str_or(pv_get(body, "type"), "?"));
+        const char *type = pv_str_or(pv_get(body, "type"), "?");
+        LOG("airplay: command %s", type);
+        /* The car button in CarPlay's dock: back to the head unit's own screen (DiPlay's onHostUiRequested). */
+        if (!strcmp(type, "requestUI")) video_hide();
         pv_free(body);
         rtsp_reply(out, r, 200, NULL, NULL, 0);
     } else if (!strcmp(m, "POST") && ENDS("/feedback")) {

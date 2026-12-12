@@ -1,0 +1,1325 @@
+#!/usr/bin/python3
+"""DiPlay for Linux: the app window, laid out as the Android DiPlay app (home, Choose iPhone, Settings with a
+category rail, Connection setup), with DiPlay's own words and colours.
+
+UI copy, palette and icons adapted from DiPlay (https://github.com/shihabal3amri/DiPlay, AGPL-3.0), which
+adapted them from DiAuto. Only settings this receiver actually implements are shown.
+
+It runs as the user. Connecting goes through pkexec (one system password prompt, remembered for a few
+minutes) to /usr/lib/diplay/diplay-helper, which runs diplay as root. Lines written to the helper's stdin:
+"open" shows CarPlay again; closing stdin disconnects.
+"""
+import json
+import locale
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "io.github.DenisDinkov.DiPlay"
+VERSION = "@VERSION@"
+HELPER = os.environ.get("DIPLAY_HELPER", "/usr/lib/diplay/diplay-helper")
+PKEXEC = os.environ.get("DIPLAY_PKEXEC", "pkexec")  # tests set "" to run a fake helper directly
+ICON_DIR = os.environ.get("DIPLAY_ICONS", "/usr/share/diplay/icons")
+HELPER_LOG = "/run/diplay/diplay.log"
+CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "diplay")
+CONFIG = os.path.join(CONFIG_DIR, "settings.json")
+AUTOSTART = os.path.join(GLib.get_user_config_dir(), "autostart", APP_ID + ".desktop")
+SOURCE = "https://github.com/Denis-Dinkov/Linux-Carplay"
+UPSTREAM = "https://github.com/shihabal3amri/DiPlay"
+
+DEFAULTS = {
+    "wireless": "hotspot",          # Connection setup: hotspot | p2p | wifi
+    "p2p_channel": "auto",          # Preferred Wi-Fi Direct channel
+    "phone": "",                    # Choose iPhone: Bluetooth address
+    "phone_name": "",
+    "connect_on_open": True,        # Connect when DiPlay opens (with a paired iPhone)
+    "default_mode": "last",         # Default connection mode: last | wireless | usb
+    "last_mode": "wireless",
+    "connect_on_bt": True,          # Connect when the selected iPhone reconnects
+    "keep_hotspot": True,           # Keep DiPlay's Wi-Fi on between connections (as a car's hotspot)
+    "open_at_login": True,          # Open after the car starts (login)
+    "ask_iphone": False,            # Ask which iPhone
+    "charge": "2400",               # iPhone charging over USB
+    "appearance": "dark",           # App appearance: dark | light | auto
+    "resolution": "auto",
+    "fps": "60",
+    "rhd": False,                   # Right-hand drive
+    "pcm": "default",
+    "language": "system",           # system | en | bg
+    "name": "DiPlay",
+    "version": 2,
+}
+
+# --------------------------------------------------------------------------------------------- strings
+# English is DiPlay's own wording; Bulgarian follows it.
+BG = {
+    "Car home": "Начало", "Back": "Назад", "Settings": "Настройки",
+    "YOUR PHONE. YOUR DRIVE.": "ТВОЯТ ТЕЛЕФОН. ТВОЕТО ПЪТУВАНЕ.",
+    "A familiar drive.": "Познато шофиране.",
+    "Your maps, music and conversations.\nCarPlay, right here on your car display.":
+        "Карти, музика и разговори.\nCarPlay, точно тук, на екрана в колата.",
+    "WIRELESS CARPLAY": "БЕЗЖИЧЕН CARPLAY", "CARPLAY OVER USB": "CARPLAY ПО USB",
+    "Ready when you are": "Готов, когато сте готови",
+    "Ready for ": "Готов за ",
+    "Connecting to your iPhone…": "Свързване с вашия iPhone…",
+    "CarPlay connected": "CarPlay е свързан",
+    "Setup needs attention": "Настройката изисква внимание",
+    "Connect phone": "Свързване на телефона", "Open CarPlay": "Отваряне на CarPlay",
+    "Choose iPhone": "Избор на iPhone", "Choose iPhone · ": "Избор на iPhone · ",
+    "Disconnect": "Прекъсване", "Connect with USB": "Свързване с USB",
+    "Plug your iPhone into a USB data port.\nAllow CarPlay when your iPhone asks.":
+        "Включете iPhone в USB порт за данни.\nРазрешете CarPlay, когато iPhone попита.",
+    "Make DiPlay feel right for your car.": "Настройте DiPlay за вашата кола.",
+    "PUBLIC PREVIEW · %s": "ПУБЛИЧЕН ПРЕГЛЕД · %s",
+    "Built-in hotspot · Keep Bluetooth and your iPhone’s Wi-Fi on.":
+        "Вградена точка за достъп · Дръжте Bluetooth и Wi-Fi на iPhone включени.",
+    "Existing Wi-Fi · Keep both devices on the same Wi-Fi and Bluetooth on. No car hotspot is needed.":
+        "Съществуваща Wi-Fi · Дръжте двете устройства в една Wi-Fi мрежа и Bluetooth включен. Не е нужна точка за достъп.",
+    # dialogs
+    "Choose your iPhone": "Изберете вашия iPhone", "Pair another": "Сдвояване на друг", "Cancel": "Отказ",
+    "Turn on Bluetooth": "Включете Bluetooth",
+    "Enable this computer’s Bluetooth and pair your iPhone first.":
+        "Първо включете Bluetooth на компютъра и сдвоете iPhone.",
+    "Open Bluetooth": "Отваряне на Bluetooth", "Later": "По-късно", "Got it": "Разбрах",
+    "Pair your iPhone": "Сдвоете вашия iPhone",
+    "On your iPhone, open Settings → Bluetooth and pair with this computer. Then return to DiPlay and choose Connect phone.":
+        "На iPhone отворете Настройки → Bluetooth и сдвоете с този компютър. После се върнете в DiPlay и изберете „Свързване на телефона“.",
+    "Connecting to %s in %d s": "Свързване с %s след %d с",
+    # settings
+    "Overview": "Общ преглед", "Connection": "Връзка", "Display": "Екран", "Audio": "Звук", "Vehicle": "Автомобил",
+    "Language": "Език", "About": "Относно", "Diagnostics": "Диагностика",
+    "The essentials for a comfortable, reliable drive.": "Основното за удобно и надеждно пътуване.",
+    "Your setup": "Вашата настройка", "Quick settings": "Бързи настройки",
+    "Phone, cable, wireless and automatic connection": "Телефон, кабел, безжична и автоматична връзка",
+    "Appearance, resolution and frame rate": "Външен вид, резолюция и кадри в секунда",
+    "Speaker output": "Звуков изход",
+    "Driving side": "Страна на волана",
+    "Choose a language for DiPlay": "Изберете език за DiPlay",
+    "About DiPlay": "За DiPlay",
+    "Save a local report when troubleshooting a connection": "Запазете локален отчет при проблем с връзката",
+    "Setup guide": "Ръководство за настройка",
+    "Choose a connection, pair your iPhone and connect.": "Изберете връзка, сдвоете iPhone и се свържете.",
+    "Connection setup": "Настройка на връзката",
+    "Choose how to connect and follow the setup steps.": "Изберете как да се свързвате и следвайте стъпките.",
+    "Open connection setup": "Отваряне",
+    "Automatic connection": "Автоматично свързване",
+    "Connect when DiPlay opens": "Свързване при отваряне на DiPlay",
+    "Default connection mode": "Режим на свързване по подразбиране",
+    "Use the default connection mode and selected iPhone when DiPlay opens. Manual connection buttons use the mode you choose.":
+        "При отваряне на DiPlay се ползват режимът по подразбиране и избраният iPhone. Бутоните за ръчно свързване ползват режима, който изберете.",
+    "Last used": "Последно ползван", "Wireless": "Безжично", "USB": "USB",
+    "Connect when the selected iPhone reconnects": "Свързване, когато избраният iPhone се свърже отново",
+    "Start wireless CarPlay when the selected iPhone connects over Bluetooth while DiPlay is open.":
+        "Стартира безжичен CarPlay, когато избраният iPhone се свърже по Bluetooth, докато DiPlay е отворен.",
+    "Open after the car starts": "Отваряне при стартиране",
+    "Opens DiPlay when you log in to this computer.": "Отваря DiPlay при влизане в компютъра.",
+    "Ask which iPhone": "Питане кой iPhone",
+    "For a car shared by several drivers: when more than one iPhone is paired, DiPlay asks which one to connect before wireless CarPlay starts; otherwise the last iPhone used connects after 8 s.":
+        "За кола с няколко шофьори: когато има повече от един сдвоен iPhone, DiPlay пита кой да свърже преди безжичния CarPlay; иначе след 8 с се свързва последно ползваният.",
+    "Wireless connection": "Безжична връзка",
+    "Keep the hotspot on between connections": "Точката за достъп остава включена между свързванията",
+    "DiPlay's Wi-Fi stays on after CarPlay ends, as a car's hotspot does, so the next connection skips its start-up. Off: it stops with CarPlay.":
+        "Wi-Fi мрежата на DiPlay остава включена след края на CarPlay, както точката за достъп на колата, и следващото свързване пропуска стартирането ѝ. Изключено: спира заедно с CarPlay.",
+    "USB connection": "USB връзка", "iPhone charging": "Зареждане на iPhone",
+    "Normal (2.4 A)": "Нормално (2.4 A)", "Reduced (1.5 A)": "Намалено (1.5 A)",
+    "Medium (1 A)": "Средно (1 A)", "Low (0.5 A)": "Ниско (0.5 A)",
+    "How much charging current DiPlay offers the iPhone over USB. If wired CarPlay drops every few seconds and the iPhone reconnects by itself, the USB port may not supply enough power: try Reduced, then Medium, then Low. Applies at the next USB connection.":
+        "Колко ток за зареждане DiPlay предлага на iPhone по USB. Ако CarPlay по кабел прекъсва на няколко секунди, USB портът може да не дава достатъчно мощност: опитайте Намалено, после Средно, после Ниско. Важи при следващата USB връзка.",
+    "Display and performance": "Екран и производителност",
+    "App appearance": "Външен вид на приложението", "Dark": "Тъмен", "Light": "Светъл", "Auto": "Автоматично",
+    "Auto follows this computer’s light/dark setting. Light and Dark stay fixed.":
+        "Автоматично следва светлия/тъмния режим на компютъра. Светъл и Тъмен са фиксирани.",
+    "Resolution": "Резолюция", "Frame rate": "Кадри в секунда",
+    "Applies at the next connection. Lower values help a slow computer.":
+        "Важи при следващото свързване. По-ниски стойности помагат на бавен компютър.",
+    "Audio routing": "Насочване на звука", "Output": "Изход",
+    "CarPlay controls": "Управление на CarPlay", "Right-hand drive": "Десен волан",
+    "Place CarPlay’s controls closer to the driver.": "Поставя управлението на CarPlay по-близо до шофьора.",
+    "App language": "Език на приложението", "System default": "По подразбиране",
+    "System default follows the device language.": "„По подразбиране“ следва езика на устройството.",
+    "Save diagnostic report": "Запазване на диагностичен отчет", "Choose save location": "Избор на място за запис",
+    "View report": "Преглед на отчета",
+    "Reports save to Downloads/DiPlay. ": "Отчетите се записват в Изтегляния/DiPlay. ",
+    "Nothing is sent automatically. Protocol payloads and credentials are excluded.":
+        "Нищо не се изпраща автоматично. Протоколни данни и пароли не се включват.",
+    "Report saved: %s": "Отчетът е запазен: %s",
+    "Report": "Отчет",
+    "Version": "Версия", "Source code": "Изходен код", "Based on DiPlay": "Базирано на DiPlay",
+    "Independent CarPlay receiver. Linux port of DiPlay. GPL-3.0; parts adapted from DiPlay are AGPL-3.0.":
+        "Независим CarPlay приемник. Linux порт на DiPlay. GPL-3.0; частите от DiPlay са AGPL-3.0.",
+    "Changes apply to your next connection.": "Промените важат при следващото свързване.",
+    # connection page
+    "Set up once. Your details stay saved for the next drive. Changes apply to your next connection.":
+        "Настройте веднъж. Данните остават запазени за следващото пътуване. Промените важат при следващото свързване.",
+    "1 · Choose your connection": "1 · Изберете връзка", "2 · Pair your iPhone": "2 · Сдвоете iPhone",
+    "3 · Connect": "3 · Свържете се", "Prefer a cable?": "Предпочитате кабел?",
+    "Built-in hotspot (recommended)": "Вградена точка за достъп (препоръчва се)",
+    "DiPlay makes its own Wi-Fi hotspot for the smoothest wireless CarPlay. You do not need to join it on your iPhone; DiPlay sends its details over Bluetooth. Your normal Wi-Fi stays on.":
+        "DiPlay прави собствена Wi-Fi мрежа за най-плавен безжичен CarPlay. Не е нужно да се свързвате с нея от iPhone; DiPlay праща данните ѝ по Bluetooth. Нормалната ви Wi-Fi остава включена.",
+    "Wi-Fi Direct": "Wi-Fi Direct",
+    "For cars without a hotspot. DiPlay makes a Wi-Fi Direct group the iPhone joins; it can use 5 GHz or a quieter channel than your normal Wi-Fi, which stays on.":
+        "За коли без точка за достъп. DiPlay прави Wi-Fi Direct група, в която iPhone влиза; тя може да е на 5 GHz или на по-тих канал от нормалната ви Wi-Fi, която остава включена.",
+    "Preferred Wi-Fi Direct channel": "Предпочитан канал за Wi-Fi Direct",
+    "Auto chooses a channel for you. Manual channels depend on what your Wi-Fi card supports. Changes apply to the next Wi-Fi Direct connection.":
+        "„Автоматично“ избира канал вместо вас. Ръчните канали зависят от Wi-Fi картата. Промените важат при следващата Wi-Fi Direct връзка.",
+    "Channel %d · %s": "Канал %d · %s",
+    "Wi-Fi Direct · Keep Bluetooth and your iPhone’s Wi-Fi on.": "Wi-Fi Direct · Дръжте Bluetooth и Wi-Fi на iPhone включени.",
+    "Wi-Fi Direct did not start. Choose Auto · 2.4 GHz or the built-in hotspot in Connection setup.":
+        "Wi-Fi Direct не тръгна. Изберете „Автоматично · 2.4 GHz“ или вградената точка за достъп в Настройка на връзката.",
+    "Existing Wi-Fi / Same LAN": "Съществуваща Wi-Fi / Същата мрежа",
+    "Use an existing router. Keep the iPhone and this computer on the same password-protected Wi-Fi.":
+        "Ползва съществуващ рутер. Дръжте iPhone и компютъра в една Wi-Fi мрежа с парола.",
+    "Keep Bluetooth and Wi-Fi on your iPhone. Pair with this computer’s Bluetooth, then select your iPhone here.":
+        "Дръжте Bluetooth и Wi-Fi на iPhone включени. Сдвоете с Bluetooth на компютъра, после изберете iPhone тук.",
+    "Connect, then accept the CarPlay prompt on your iPhone. An internet plan is not required.":
+        "Свържете се и приемете запитването за CarPlay на iPhone. Не е нужен интернет.",
+    "Use a USB data cable and a USB data port. Unlock your iPhone and allow CarPlay. No hotspot setup is needed.":
+        "Ползвайте USB кабел за данни и USB порт за данни. Отключете iPhone и разрешете CarPlay. Не е нужна точка за достъп.",
+    "Selected": "Избрано",
+    # problems (home card, last line)
+    "No iPhone on USB. Use a data cable and a USB port that carries data.":
+        "Няма iPhone на USB. Ползвайте кабел и USB порт за данни.",
+    "Unlock the iPhone and tap Trust.": "Отключете iPhone и натиснете „Доверие“.",
+    "The iPhone was not trusted. Unplug the cable, plug it in again and tap Trust.":
+        "iPhone не беше доверен. Извадете кабела, включете го отново и натиснете „Доверие“.",
+    "No paired iPhone in range. Pair it in Bluetooth settings and keep Bluetooth on.":
+        "Няма сдвоен iPhone наблизо. Сдвоете го в настройките за Bluetooth и дръжте Bluetooth включен.",
+    "The Wi-Fi needs a password: wireless CarPlay starts only on a WPA2 network.":
+        "Wi-Fi мрежата трябва да е с парола: безжичният CarPlay тръгва само в WPA2 мрежа.",
+    "This computer is not on a Wi-Fi network.": "Компютърът не е свързан към Wi-Fi мрежа.",
+    "The hotspot did not start. Choose Existing Wi-Fi in Connection setup, or save a diagnostic report.":
+        "Точката за достъп не тръгна. Изберете „Съществуваща Wi-Fi“ в Настройка на връзката или запазете диагностичен отчет.",
+    "Administrator permission was not given.": "Не бяха дадени администраторски права.",
+    "DiPlay stopped. Save a diagnostic report in Settings → Diagnostics.":
+        "DiPlay спря. Запазете диагностичен отчет от Настройки → Диагностика.",
+    "The iPhone disconnected. DiPlay waits for it to come back.": "iPhone се разкачи. DiPlay изчаква да се върне.",
+    "CarPlay is on its own screen. Ctrl+Alt+F2 returns to the desktop; Open CarPlay goes back.":
+        "CarPlay е на отделен екран. Ctrl+Alt+F2 връща работния плот; „Отваряне на CarPlay“ връща CarPlay.",
+    "The car button in CarPlay brought you back. Open CarPlay returns to it.":
+        "Бутонът с колата в CarPlay ви върна тук. „Отваряне на CarPlay“ ви връща обратно.",
+    "Switch to the light appearance": "Светъл вид", "Switch to the dark appearance": "Тъмен вид",
+}
+LANG = "en"
+
+
+def _(s):
+    return BG.get(s, s) if LANG == "bg" else s
+
+
+def pick_language(choice):
+    global LANG
+    if choice in ("en", "bg"):
+        LANG = choice
+        return
+    env = (os.environ.get("LANGUAGE") or os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES")
+           or os.environ.get("LANG") or (locale.getlocale()[0] or ""))
+    LANG = "bg" if env.lower().startswith("bg") else "en"
+
+
+# --------------------------------------------------------------------------------------------- style
+# DiPlayPalette.DARK / LIGHT
+PALETTE = {
+    "dark": dict(bg="#0c111b", surface="#151e2c", button="#1f2b3d", outline="#2a384b", rail="#18365c",
+                 rail_outline="#2a5282", text="#f1f5fc", muted="#a8b6ca", accent="#a6c8ff", on_accent="#0c111b",
+                 track="#32588c", track_off="#2a384b", warning="#ffc480", success="#7fcd9a", danger="#be2d2d"),
+    "light": dict(bg="#e9eef6", surface="#f8fafd", button="#dce5f1", outline="#a7b5c7", rail="#d7e5f7",
+                  rail_outline="#91add0", text="#1c1c1e", muted="#5a6474", accent="#245a9c", on_accent="#ffffff",
+                  track="#245a9c", track_off="#a7b5c7", warning="#7a4500", success="#286b3f", danger="#9b3030"),
+}
+CSS = """
+window.dp, window.dp .dp-bg {{ background: {bg}; color: {text}; }}
+.dp label {{ color: {text}; }}
+.dp .dp-muted {{ color: {muted}; }}
+.dp .dp-accent {{ color: {accent}; }}
+.dp .dp-warning {{ color: {warning}; }}
+.dp .dp-eyebrow {{ font-size: 12px; font-weight: 700; letter-spacing: 2px; color: {accent}; }}
+.dp .dp-hero {{ font-size: 40px; font-weight: 800; }}
+.dp .dp-lead {{ font-size: 19px; color: {muted}; }}
+.dp .dp-title {{ font-size: 26px; font-weight: 700; }}
+.dp .dp-page-title {{ font-size: 34px; font-weight: 800; }}
+.dp .dp-section {{ font-size: 22px; font-weight: 700; }}
+.dp .dp-status {{ font-size: 24px; font-weight: 700; }}
+.dp .dp-small {{ font-size: 12px; letter-spacing: 1px; color: {muted}; }}
+.dp .dp-note {{ font-size: 14px; color: {muted}; }}
+.dp .dp-hint {{ font-size: 15px; color: {muted}; }}
+.dp .dp-card {{ background: {surface}; border: 1px solid {outline}; border-radius: 24px; padding: 24px; }}
+.dp .dp-row {{ padding: 12px 0; }}
+.dp .dp-row-title {{ font-size: 17px; font-weight: 600; }}
+.dp .dp-sep {{ background: {outline}; min-height: 1px; }}
+.dp button.dp-btn {{ background: {button}; color: {text}; border: 1px solid {outline}; border-radius: 18px;
+    font-size: 18px; font-weight: 700; padding: 12px 20px; min-height: 32px; box-shadow: none; }}
+.dp button.dp-btn label {{ color: {text}; }}
+.dp button.dp-btn:hover {{ background: mix({button}, {accent}, 0.12); }}
+.dp button.dp-btn:disabled {{ opacity: 0.5; }}
+.dp button.dp-primary {{ background: {accent}; border-color: {accent}; }}
+.dp button.dp-primary label {{ color: {on_accent}; }}
+.dp button.dp-primary:hover {{ background: mix({accent}, {text}, 0.12); }}
+.dp button.dp-big {{ min-height: 44px; font-size: 20px; }}
+.dp button.dp-header {{ background: {button}; border: 1px solid {outline}; border-radius: 16px; padding: 8px 16px;
+    font-size: 16px; font-weight: 700; min-height: 34px; color: {text}; box-shadow: none; }}
+.dp button.dp-header image {{ color: {text}; }}
+.dp button.dp-icon {{ background: {button}; border: 1px solid {outline}; border-radius: 16px; min-width: 50px;
+    min-height: 50px; padding: 0; color: {text}; box-shadow: none; }}
+.dp button.dp-rail {{ background: transparent; border: 1px solid transparent; border-radius: 16px; padding: 12px 16px;
+    font-size: 16px; font-weight: 600; color: {text}; box-shadow: none; }}
+.dp button.dp-rail image {{ color: {muted}; }}
+.dp button.dp-rail.selected {{ background: {rail}; border-color: {rail_outline}; }}
+.dp button.dp-rail.selected image {{ color: {accent}; }}
+.dp button.dp-summary {{ background: {surface}; border: 1px solid {outline}; border-radius: 20px; padding: 16px 20px;
+    box-shadow: none; }}
+.dp button.dp-summary image {{ color: {accent}; }}
+.dp button.dp-choice {{ background: {surface}; border: 2px solid {outline}; border-radius: 20px; padding: 16px; box-shadow: none; }}
+.dp button.dp-choice.selected {{ border-color: {accent}; background: {rail}; }}
+.dp switch {{ background: {track_off}; border-radius: 16px; }}
+.dp switch:checked {{ background: {track}; }}
+.dp switch slider {{ background: {text}; }}
+.dp dropdown > button {{ background: {button}; border: 1px solid {outline}; border-radius: 14px; color: {text};
+    box-shadow: none; padding: 6px 12px; }}
+.dp textview, .dp textview text {{ background: {surface}; color: {text}; }}
+"""
+
+
+# --------------------------------------------------------------------------------------------- settings
+SETTINGS_VERSION = 2
+
+
+def load_settings():
+    s = dict(DEFAULTS)
+    saved = {}
+    try:
+        with open(CONFIG) as f:
+            saved = json.load(f)
+        s.update({k: v for k, v in saved.items() if k in DEFAULTS})
+    except (OSError, ValueError):
+        pass
+    if saved and saved.get("version", 1) < 2:
+        # 2: automatic connection became the default, as in DiPlay; settings saved before kept the old values
+        s.update(connect_on_open=True, connect_on_bt=True, open_at_login=True)
+    s["version"] = SETTINGS_VERSION
+    return s
+
+
+def save_settings(s):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(s, f, indent=2)
+    os.replace(tmp, CONFIG)
+
+
+def set_autostart(on):
+    if on:
+        os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
+        with open(AUTOSTART, "w") as f:
+            f.write("[Desktop Entry]\nType=Application\nName=DiPlay\nExec=diplay-app\n"
+                    "Icon=%s\nX-GNOME-Autostart-enabled=true\n" % APP_ID)
+    elif os.path.exists(AUTOSTART):
+        os.remove(AUTOSTART)
+
+
+def screen_size():
+    try:
+        with open("/sys/class/graphics/fb0/virtual_size") as f:
+            w, h = (int(x) for x in f.read().split(","))
+        return w, h
+    except (OSError, ValueError):
+        return 0, 0
+
+
+def stream_size(choice):
+    """CarPlay picture size. "auto": the screen's shape at 1280 wide; "NN": NN % of the screen (as DiPlay)."""
+    w, h = screen_size()
+    if w <= 0 or h <= 0:
+        w, h = 1024, 600
+    if choice == "auto":
+        out_w = min(w, 1280)
+    elif choice.isdigit():
+        out_w = w * int(choice) // 100
+    else:
+        return choice
+    out_w = max(640, min(out_w, 1920)) // 2 * 2
+    out_h = max(360, min(1080, round(out_w * h / w / 2) * 2))
+    return "%dx%d" % (out_w, out_h)
+
+
+def alsa_outputs():
+    outs = [("default", "default")]
+    try:
+        text = subprocess.run(["aplay", "-L"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return outs
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not line or line[0].isspace() or line in ("null", "default"):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9:,=_.-]{1,64}", line):
+            continue
+        if line.startswith(("hw:", "dmix:", "dsnoop:", "front:", "surround", "iec958", "hdmi:")):
+            continue
+        desc = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        outs.append((line, "%s — %s" % (line, desc) if desc else line))
+    return outs
+
+
+# --------------------------------------------------------------------------------------------- Bluetooth
+def bluetoothctl(*args):
+    try:
+        return subprocess.run(["bluetoothctl", *args], capture_output=True, text=True, timeout=4).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def bt_state():
+    """None: no Bluetooth; False: off; True: on."""
+    out = bluetoothctl("show")
+    if "Controller" not in out:
+        return None
+    return "Powered: yes" in out
+
+
+def paired_phones():
+    """Paired devices that look like phones (BlueZ icon phone), sorted by name; all paired if none do."""
+    out = bluetoothctl("devices", "Paired") or bluetoothctl("paired-devices")
+    devices = []
+    for line in out.splitlines():
+        m = re.match(r"Device ([0-9A-F:]{17}) (.*)", line.strip())
+        if m:
+            devices.append((m.group(1), m.group(2)))
+    phones = []
+    for addr, name in devices:
+        info = bluetoothctl("info", addr)
+        if "Icon: phone" in info or "iPhone" in name:
+            phones.append((addr, name, "Connected: yes" in info))
+    if not phones:
+        phones = [(a, n, False) for a, n in devices]
+    return sorted(phones, key=lambda p: p[1].lower())
+
+
+def open_bluetooth_settings():
+    for cmd in (["gnome-control-center", "bluetooth"], ["blueman-manager"], ["systemsettings", "kcm_bluetooth"]):
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except OSError:
+            continue
+
+
+# --------------------------------------------------------------------------------------------- engine log
+# (log substring, problem line or None, state). state: busy, live, problem
+LOG_RULES = [
+    ("helper: hotspot: Wi-Fi Direct", "Wi-Fi Direct did not start. Choose Auto · 2.4 GHz or the built-in hotspot in Connection setup.", "problem"),
+    ("helper: hotspot: no Wi-Fi Direct", "Wi-Fi Direct did not start. Choose Auto · 2.4 GHz or the built-in hotspot in Connection setup.", "problem"),
+    ("helper: hotspot:", "The hotspot did not start. Choose Existing Wi-Fi in Connection setup, or save a diagnostic report.", "problem"),
+    ("helper: bad option", "DiPlay stopped. Save a diagnostic report in Settings → Diagnostics.", "problem"),
+    ("usb: no iPhone on USB", "No iPhone on USB. Use a data cable and a USB port that carries data.", "problem"),
+    ("usb: unlock the iPhone and tap Trust", "Unlock the iPhone and tap Trust.", "busy"),
+    ("usb: CarPlay mode request rejected", "Unlock the iPhone and tap Trust.", "busy"),
+    ("usb: lockdown handshake failed", "The iPhone was not trusted. Unplug the cable, plug it in again and tap Trust.", "problem"),
+    ("bt: no paired iPhone", "No paired iPhone in range. Pair it in Bluetooth settings and keep Bluetooth on.", "busy"),
+    ("has no iAP2 service", "No paired iPhone in range. Pair it in Bluetooth settings and keep Bluetooth on.", "busy"),
+    ("wifi: no password", "The Wi-Fi needs a password: wireless CarPlay starts only on a WPA2 network.", "problem"),
+    ("wifi: no connected Wi-Fi", "This computer is not on a Wi-Fi network.", "problem"),
+    ("bt: RFCOMM connected", None, "busy"),
+    ("airplay: first video frame", "CarPlay is on its own screen. Ctrl+Alt+F2 returns to the desktop; Open CarPlay goes back.", "live"),
+    ("screen: CarPlay on console", "CarPlay is on its own screen. Ctrl+Alt+F2 returns to the desktop; Open CarPlay goes back.", "live"),
+    ("screen: CarPlay hidden", "The car button in CarPlay brought you back. Open CarPlay returns to it.", "home"),
+    ("screen: CarPlay shown again", "CarPlay is on its own screen. Ctrl+Alt+F2 returns to the desktop; Open CarPlay goes back.", "live"),
+    ("airplay: screen stream ended", "The iPhone disconnected. DiPlay waits for it to come back.", "ended"),
+    ("usb: iAP2 ended", "The iPhone disconnected. DiPlay waits for it to come back.", "ended"),
+]
+SETUP_PROBLEMS = {
+    "Wi-Fi Direct did not start. Choose Auto · 2.4 GHz or the built-in hotspot in Connection setup.",
+    "The hotspot did not start. Choose Existing Wi-Fi in Connection setup, or save a diagnostic report.",
+    "The Wi-Fi needs a password: wireless CarPlay starts only on a WPA2 network.",
+    "This computer is not on a Wi-Fi network.",
+}
+
+
+# --------------------------------------------------------------------------------------------- widgets
+def label(text, *classes, wrap=True, xalign=0.0):
+    lb = Gtk.Label(label=text, wrap=wrap, xalign=xalign)
+    lb.set_wrap_mode(2)  # Pango.WrapMode.WORD_CHAR
+    for c in classes:
+        lb.add_css_class(c)
+    return lb
+
+
+def vbox(spacing=0, *children):
+    b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
+    for c in children:
+        b.append(c)
+    return b
+
+
+def hbox(spacing=0, *children):
+    b = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=spacing)
+    for c in children:
+        b.append(c)
+    return b
+
+
+def icon(name, size=24):
+    img = Gtk.Image.new_from_icon_name("diplay-%s-symbolic" % name)
+    img.set_pixel_size(size)
+    return img
+
+
+def button(text, primary=False, big=False, click=None):
+    b = Gtk.Button(label=text)
+    b.add_css_class("dp-btn")
+    if primary:
+        b.add_css_class("dp-primary")
+    if big:
+        b.add_css_class("dp-big")
+    if click:
+        b.connect("clicked", lambda *_a: click())
+    return b
+
+
+def card(*children, spacing=0):
+    c = vbox(spacing, *children)
+    c.add_css_class("dp-card")
+    return c
+
+
+# --------------------------------------------------------------------------------------------- window
+class Window(Adw.ApplicationWindow):
+    CATEGORIES = [("overview", "Overview", "overview"), ("connection", "Connection", "connection"),
+                  ("display", "Display", "display"), ("audio", "Audio", "audio"), ("vehicle", "Vehicle", "car"),
+                  ("language", "Language", "language"), ("about", "About", "about"),
+                  ("diagnostics", "Diagnostics", "diagnostics")]
+
+    def __init__(self, app):
+        super().__init__(application=app, title="DiPlay", default_width=1180, default_height=780)
+        self.set_size_request(400, 500)
+        self.add_css_class("dp")
+        self.s = load_settings()
+        pick_language(self.s["language"])
+        self.proc = None
+        self.mode = None            # usb | wireless (what is running)
+        self.live = False           # a picture has arrived
+        self.problem = None         # the last problem line, as DiPlay's "last connection problem"
+        self.stopping = False
+        self.log = []
+        self.log_buffer = None
+        self.page = "home"
+        self.category = "overview"
+        self.breakpoints = []
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        Adw.StyleManager.get_default().connect("notify::dark", lambda *_a: self.apply_appearance())
+        self.toasts = Adw.ToastOverlay()
+        self.set_content(self.toasts)
+        self.apply_appearance()
+        self.render()
+        self.connect("close-request", self.on_close)
+        self.watch_bluetooth()
+        if self.s["open_at_login"] and not os.path.exists(AUTOSTART):
+            set_autostart(True)  # on by default, like DiPlay opening after the car starts
+        if self.s["connect_on_open"]:
+            GLib.timeout_add(300, self.connect_default)
+
+    # -------------------------------------------------------------- appearance
+    def night(self):
+        a = self.s["appearance"]
+        return Adw.StyleManager.get_default().get_dark() if a == "auto" else a == "dark"
+
+    def apply_appearance(self):
+        sm = Adw.StyleManager.get_default()
+        a = self.s["appearance"]
+        sm.set_color_scheme(Adw.ColorScheme.FORCE_DARK if a == "dark" else
+                            Adw.ColorScheme.FORCE_LIGHT if a == "light" else Adw.ColorScheme.DEFAULT)
+        self.css.load_from_string(CSS.format(**PALETTE["dark" if self.night() else "light"]))
+
+    def toggle_appearance(self):
+        self.s["appearance"] = "light" if self.night() else "dark"
+        save_settings(self.s)
+        self.apply_appearance()
+        self.render()
+
+    def appearance_button(self):
+        b = Gtk.Button(icon_name="diplay-night-symbolic" if self.night() else "diplay-day-symbolic")
+        b.add_css_class("dp-icon")
+        b.set_tooltip_text(_("Switch to the light appearance") if self.night() else _("Switch to the dark appearance"))
+        b.connect("clicked", lambda *_a: self.toggle_appearance())
+        return b
+
+    # -------------------------------------------------------------- pages
+    def breakpoint(self, width, setters):
+        bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: %dsp" % width))
+        for obj, prop, value in setters:
+            bp.add_setter(obj, prop, value)
+        self.add_breakpoint(bp)
+        self.breakpoints.append(bp)
+
+    def render(self):
+        # breakpoints point at widgets of the page being replaced: drop them (libadwaita has no remove; a
+        # breakpoint without setters is inert)
+        for bp in self.breakpoints:
+            bp.set_condition(Adw.BreakpointCondition.parse("max-width: 1px"))
+        self.breakpoints = []
+        self.status = None
+        if self.page == "settings":
+            root = self.settings_page()
+        else:
+            content = vbox(0)
+            for side in ("start", "end"):
+                getattr(content, "set_margin_" + side)(32)
+            content.set_margin_top(24)
+            content.set_margin_bottom(32)
+            content.append(self.standard_header())
+            content.append(Gtk.Box(height_request=24))
+            if self.page == "connection":
+                self.connection_page(content)
+            elif self.page == "report":
+                self.report_page(content)
+            else:
+                self.home(content)
+            root = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True, child=content)
+            root.add_css_class("dp-bg")
+        self.toasts.set_child(root)
+        self.refresh_status()
+
+    def go(self, page, category=None):
+        if self.page == "report":
+            self.log_buffer = None
+        if page == "connection":
+            self.return_to = self.page  # Back returns where Connection setup was opened from
+        self.page = page
+        if category:
+            self.category = category
+        self.render()
+
+    def standard_header(self):
+        row = hbox(12)
+        logo = Gtk.Image.new_from_icon_name(APP_ID)
+        logo.set_pixel_size(36)
+        row.append(logo)
+        t = label("DiPlay", "dp-title")
+        t.set_hexpand(True)
+        row.append(t)
+        row.append(self.appearance_button())
+        home = self.page == "home"
+        b = Gtk.Button()
+        b.add_css_class("dp-header")
+        b.set_child(hbox(8, icon("car" if home else "back", 20), label(_("Car home") if home else _("Back"), wrap=False)))
+        b.connect("clicked", lambda *_a: self.minimize() if home else self.back())
+        row.append(b)
+        return row
+
+    def back(self):
+        if self.page == "report":
+            self.go("settings", "diagnostics")
+        elif self.page == "connection" and getattr(self, "return_to", "home") == "settings":
+            self.go("settings")
+        elif self.page == "settings" and self.category != "overview" and self.get_width() < 850:
+            self.go("settings", "overview")
+        else:
+            self.go("home")
+
+    # -------------------------------------------------------------- home
+    def home(self, content):
+        hero = label(_("A familiar drive."), "dp-hero")
+        hero.set_margin_top(12)
+        hero.set_margin_bottom(10)
+        left = vbox(0, label(_("YOUR PHONE. YOUR DRIVE."), "dp-eyebrow"), hero,
+                    label(_("Your maps, music and conversations.\nCarPlay, right here on your car display."), "dp-lead"))
+        left.set_hexpand(True)
+        logo = Gtk.Image.new_from_icon_name(APP_ID)
+        logo.set_pixel_size(96)
+        branding = vbox(0, logo)
+        branding.set_valign(Gtk.Align.CENTER)
+        branding.set_size_request(340, -1)
+
+        c = card()
+        c.set_hexpand(True)
+        self.card_title = label(_("WIRELESS CARPLAY"), "dp-eyebrow")
+        c.append(self.card_title)
+        self.status = label(_("Ready when you are"), "dp-status")
+        self.status.set_margin_top(10)
+        self.status.set_margin_bottom(16)
+        c.append(self.status)
+        self.connect_btn = button(_("Connect phone"), primary=True, big=True, click=self.on_connect_phone)
+        c.append(self.connect_btn)
+        self.hint = label(self.connection_hint(), "dp-hint")
+        self.hint.set_margin_top(14)
+        c.append(self.hint)
+        self.problem_label = label("", "dp-hint")
+        self.problem_label.set_margin_top(14)
+        c.append(self.problem_label)
+        self.choose_btn = button(self.choose_title(), click=self.choose_phone)
+        self.choose_btn.set_margin_top(16)
+        c.append(self.choose_btn)
+        self.disconnect_btn = button(_("Disconnect"), click=self.stop)
+        self.disconnect_btn.set_margin_top(16)
+        c.append(self.disconnect_btn)
+
+        right = vbox(0)
+        right.set_size_request(340, -1)
+        right.append(button(_("Connect with USB"), big=True, click=lambda: self.start("usb")))
+        n = label(_("Plug your iPhone into a USB data port.\nAllow CarPlay when your iPhone asks."), "dp-note", xalign=0.5)
+        n.set_justify(Gtk.Justification.CENTER)
+        n.set_margin_top(10)
+        n.set_margin_bottom(24)
+        right.append(n)
+        right.append(button(_("Settings"), big=True, click=lambda: self.go("settings", "overview")))
+        n = label(_("Make DiPlay feel right for your car."), "dp-note", xalign=0.5)
+        n.set_margin_top(10)
+        n.set_margin_bottom(24)
+        right.append(n)
+        right.append(label(_("PUBLIC PREVIEW · %s") % VERSION, "dp-small", xalign=0.5))
+
+        top = hbox(40, left, branding)
+        bottom = hbox(40, c, right)
+        content.append(top)
+        content.append(Gtk.Box(height_request=26))
+        content.append(bottom)
+        # a narrow window stacks everything in one column, as DiPlay does on a small screen
+        self.breakpoint(850, [(top, "orientation", Gtk.Orientation.VERTICAL),
+                              (bottom, "orientation", Gtk.Orientation.VERTICAL),
+                              (right, "width-request", -1), (branding, "width-request", -1)])
+
+    def connection_hint(self):
+        if self.s["wireless"] == "wifi":
+            return _("Existing Wi-Fi · Keep both devices on the same Wi-Fi and Bluetooth on. No car hotspot is needed.")
+        if self.s["wireless"] == "p2p":
+            return _("Wi-Fi Direct · Keep Bluetooth and your iPhone’s Wi-Fi on.")
+        return _("Built-in hotspot · Keep Bluetooth and your iPhone’s Wi-Fi on.")
+
+    def choose_title(self):
+        return _("Choose iPhone · ") + self.s["phone_name"] if self.s["phone"] else _("Choose iPhone")
+
+    def refresh_status(self):
+        if not self.status:
+            return
+        running = self.proc is not None
+        wired = running and self.mode == "usb"
+        self.card_title.set_label(_("CARPLAY OVER USB") if wired else _("WIRELESS CARPLAY"))
+        self.hint.set_visible(not wired)
+        if self.live:
+            text = _("CarPlay connected")
+        elif running:
+            text = _("Connecting to your iPhone…")
+        elif self.problem in SETUP_PROBLEMS:
+            text = _("Setup needs attention")
+        elif self.s["phone"]:
+            text = _("Ready for ") + self.s["phone_name"]
+        else:
+            text = _("Ready when you are")
+        self.status.set_label(text)
+        self.problem_label.set_visible(bool(self.problem))
+        self.problem_label.set_label(_(self.problem) if self.problem else "")
+        if self.problem and not self.live:
+            self.problem_label.add_css_class("dp-warning")
+        else:
+            self.problem_label.remove_css_class("dp-warning")
+        self.connect_btn.set_label(_("Open CarPlay") if running and self.live else _("Connect phone"))
+        self.connect_btn.set_sensitive(not running or self.live)
+        self.disconnect_btn.set_visible(running)
+        self.choose_btn.set_label(self.choose_title())
+
+    # -------------------------------------------------------------- connecting
+    def connect_default(self):
+        """Connect when DiPlay opens: silently, and only when there is something to connect to (a paired iPhone,
+        or for USB an Apple device on the bus); otherwise wait for the iPhone's Bluetooth to come back."""
+        mode = self.s["default_mode"]
+        if mode == "last":
+            mode = self.s["last_mode"]
+        if mode == "usb":
+            if any(open(p).read().strip() == "05ac" for p in __import__("glob").glob("/sys/bus/usb/devices/*/idVendor")):
+                self.start("usb")
+            return False
+        if not bt_state():
+            return False
+        phones = paired_phones()
+        chosen = [p for p in phones if p[0] == self.s["phone"]] or phones[:1]
+        if chosen:
+            self.select_phone(chosen[0])
+            self.start("wireless")
+        return False
+
+    def bluetooth_ready(self):
+        """DiPlay's checks before wireless: Bluetooth on, and an iPhone paired. Returns the paired phones."""
+        if not bt_state():
+            self.dialog(_("Turn on Bluetooth"), _("Enable this computer’s Bluetooth and pair your iPhone first."),
+                        [("later", _("Later")), ("open", _("Open Bluetooth"))], {"open": open_bluetooth_settings})
+            return None
+        phones = paired_phones()
+        if not phones:
+            self.dialog(_("Pair your iPhone"),
+                        _("On your iPhone, open Settings → Bluetooth and pair with this computer. Then return to DiPlay and choose Connect phone."),
+                        [("ok", _("Got it")), ("open", _("Open Bluetooth"))], {"open": open_bluetooth_settings})
+            return None
+        return phones
+
+    def on_connect_phone(self):
+        if self.proc and self.live:
+            self.write_helper(b"open\n")  # Open CarPlay
+            return
+        if self.proc:
+            return
+        phones = self.bluetooth_ready()
+        if not phones:
+            return
+        known = [p for p in phones if p[0] == self.s["phone"]]
+        if self.s["ask_iphone"] and len(phones) > 1:
+            connected = [p for p in phones if p[2]]
+            if len(connected) == 1:  # alone on Bluetooth: no question
+                self.select_phone(connected[0])
+                self.start("wireless")
+            else:
+                self.choose_phone(start_after=True, countdown=8)
+            return
+        if not known and len(phones) > 1:
+            self.choose_phone(start_after=True)
+            return
+        if not known:
+            self.select_phone(phones[0])
+        self.start("wireless")
+
+    def select_phone(self, p):
+        self.s["phone"], self.s["phone_name"] = p[0], p[1]
+        save_settings(self.s)
+        self.refresh_status()
+
+    def choose_phone(self, start_after=False, countdown=0):
+        phones = self.bluetooth_ready()
+        if not phones:
+            return
+        dlg = Adw.AlertDialog(heading=_("Choose your iPhone"))
+        lst = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        lst.add_css_class("boxed-list")
+        timer = {"id": 0, "left": countdown}
+
+        def cancel_timer():
+            if timer["id"]:
+                GLib.source_remove(timer["id"])
+                timer["id"] = 0
+
+        def pick(p):
+            cancel_timer()
+            self.select_phone(p)
+            dlg.close()
+            if start_after:
+                self.start("wireless")
+
+        for p in phones:
+            row = Adw.ActionRow(title=p[1], subtitle=p[0] + (" · Bluetooth" if p[2] else ""), activatable=True)
+            if p[0] == self.s["phone"]:
+                row.add_suffix(Gtk.Image.new_from_icon_name("object-select-symbolic"))
+            row.connect("activated", lambda _r, p=p: pick(p))
+            lst.append(row)
+        dlg.set_extra_child(lst)
+        dlg.add_response("pair", _("Pair another"))
+        dlg.add_response("cancel", _("Cancel"))
+        dlg.set_close_response("cancel")
+
+        def on_response(_d, resp):
+            cancel_timer()
+            if resp == "pair":
+                open_bluetooth_settings()
+
+        dlg.connect("response", on_response)
+        last = [p for p in phones if p[0] == self.s["phone"]] or phones[:1]
+        if countdown:
+            def tick():
+                timer["left"] -= 1
+                if timer["left"] <= 0:
+                    timer["id"] = 0
+                    pick(last[0])
+                    return False
+                dlg.set_body(_("Connecting to %s in %d s") % (last[0][1], timer["left"]))
+                return True
+            dlg.set_body(_("Connecting to %s in %d s") % (last[0][1], countdown))
+            timer["id"] = GLib.timeout_add_seconds(1, tick)
+        dlg.present(self)
+
+    def dialog(self, heading, body, responses, actions):
+        dlg = Adw.AlertDialog(heading=heading, body=body)
+        for rid, text in responses:
+            dlg.add_response(rid, text)
+        dlg.set_default_response(responses[-1][0])
+        dlg.set_close_response(responses[0][0])
+        dlg.connect("response", lambda _d, r: actions[r]() if r in actions else None)
+        dlg.present(self)
+
+    def start(self, mode):
+        if self.proc:
+            return
+        s = self.s
+        helper_mode = "usb" if mode == "usb" else (s["wireless"] if s["wireless"] in ("hotspot", "p2p", "wifi") else "hotspot")
+        args = ([PKEXEC] if PKEXEC else []) + [
+            HELPER, "--mode", helper_mode, "--name", s["name"] or "DiPlay",
+            "--size", stream_size(s["resolution"]), "--fps", s["fps"], "--pcm", s["pcm"],
+            "--rhd", "1" if s["rhd"] else "0", "--charge", s["charge"], "--keep", "1" if s["keep_hotspot"] else "0"]
+        if helper_mode == "p2p":
+            args += ["--channel", s["p2p_channel"]]
+        if mode != "usb" and re.fullmatch(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}", s["phone"] or ""):
+            args += ["--phone", s["phone"]]
+        self.add_log("app: " + " ".join(args))
+        try:
+            self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, bufsize=0)
+        except OSError as e:
+            self.add_log("app: cannot start: %s" % e)
+            self.problem = "DiPlay stopped. Save a diagnostic report in Settings → Diagnostics."
+            self.refresh_status()
+            return
+        self.mode = "usb" if mode == "usb" else "wireless"
+        self.s["last_mode"] = self.mode
+        save_settings(self.s)
+        self.live = False
+        self.problem = None
+        self.stopping = False
+        threading.Thread(target=self.reader, args=(self.proc,), daemon=True).start()
+        self.refresh_status()
+
+    def reader(self, proc):
+        for raw in iter(proc.stdout.readline, b""):
+            GLib.idle_add(self.on_line, raw.decode("utf-8", "replace").rstrip("\n"))
+        code = proc.wait()
+        GLib.idle_add(self.on_exit, proc, code)
+
+    def on_line(self, line):
+        self.add_log(line)
+        if "stats " in line:
+            return False
+        for needle, problem, state in LOG_RULES:
+            if needle in line:
+                if state == "home":  # the car button in CarPlay's dock: DiPlay's own screen comes to the front
+                    self.go("home") if self.page != "home" else None
+                    self.present()
+                if state == "live":
+                    self.live = True
+                elif state == "ended":
+                    self.live = False
+                self.problem = problem
+                self.refresh_status()
+                break
+        return False
+
+    def on_exit(self, proc, code):
+        if proc is not self.proc:
+            return False
+        self.proc = None
+        self.live = False
+        self.add_log("app: DiPlay exited with code %d" % code)
+        transient = (None, "Unlock the iPhone and tap Trust.",
+                     "CarPlay is on its own screen. Ctrl+Alt+F2 returns to the desktop; Open CarPlay goes back.",
+                     "The iPhone disconnected. DiPlay waits for it to come back.")
+        if code in (126, 127) and PKEXEC:
+            self.problem = "Administrator permission was not given."
+        elif self.stopping or code == 0:
+            if self.problem in transient:
+                self.problem = None
+        elif self.problem in transient:
+            self.problem = "DiPlay stopped. Save a diagnostic report in Settings → Diagnostics."
+        self.stopping = False
+        self.refresh_status()
+        return False
+
+    def write_helper(self, data):
+        try:
+            self.proc.stdin.write(data)
+            self.proc.stdin.flush()
+        except (OSError, AttributeError, ValueError):
+            pass
+
+    def stop(self):
+        if not self.proc:
+            return
+        self.stopping = True
+        try:
+            self.proc.stdin.close()  # the helper disconnects when its stdin closes
+        except OSError:
+            pass
+
+    def on_close(self, *_a):
+        self.stop()
+        return False
+
+    def watch_bluetooth(self):
+        """"Connect when the selected iPhone reconnects": BlueZ reports Connected on the chosen phone."""
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except GLib.Error:
+            return
+
+        def on_signal(_c, _sender, path, _iface, _signal, params):
+            iface, changed, _inv = params.unpack()
+            if iface != "org.bluez.Device1" or not changed.get("Connected"):
+                return
+            addr = path.rsplit("dev_", 1)[-1].replace("_", ":")
+            if self.s["connect_on_bt"] and not self.proc and (addr == self.s["phone"] or not self.s["phone"]):
+                self.add_log("app: %s connected over Bluetooth; connecting" % addr)
+                GLib.timeout_add(1500, lambda: self.start("wireless") and False)
+
+        bus.signal_subscribe("org.bluez", "org.freedesktop.DBus.Properties", "PropertiesChanged", None, None,
+                             Gio.DBusSignalFlags.NONE, on_signal)
+
+    def add_log(self, line):
+        self.log.append("%s %s" % (time.strftime("%H:%M:%S"), line))
+        del self.log[:-5000]
+        if self.log_buffer is not None:
+            self.log_buffer.insert(self.log_buffer.get_end_iter(), self.log[-1] + "\n")
+
+    # -------------------------------------------------------------- settings
+    def settings_page(self):
+        outer = vbox(0)
+        outer.add_css_class("dp-bg")
+        header = hbox(12)
+        b = Gtk.Button()
+        b.add_css_class("dp-header")
+        b.set_child(hbox(8, icon("back", 20), label(_("Back"), wrap=False)))
+        b.connect("clicked", lambda *_a: self.back())
+        header.append(b)
+        t = label(_("Settings"), "dp-title")
+        t.set_hexpand(True)
+        header.append(t)
+        header.append(self.appearance_button())
+        for side in ("start", "end"):
+            getattr(header, "set_margin_" + side)(32)
+        header.set_margin_top(24)
+        header.set_margin_bottom(16)
+        outer.append(header)
+        rail = vbox(6)
+        rail.set_margin_start(24)
+        rail.set_margin_end(8)
+        for key, title, ic in self.CATEGORIES:
+            rb = Gtk.Button()
+            rb.add_css_class("dp-rail")
+            if key == self.category:
+                rb.add_css_class("selected")
+            rb.set_child(hbox(14, icon(ic, 22), label(_(title), wrap=False)))
+            rb.connect("clicked", lambda _b, k=key: self.go("settings", k))
+            rail.append(rb)
+        rail_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, child=rail)
+        rail_scroll.set_size_request(250, -1)
+        content = vbox(0)
+        content.set_margin_start(16)
+        content.set_margin_end(32)
+        content.set_margin_bottom(32)
+        getattr(self, "cat_" + self.category)(content)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, child=content, hexpand=True, vexpand=True)
+        body = hbox(0, rail_scroll, scroll)
+        body.set_vexpand(True)
+        outer.append(body)
+        # narrow: no rail; Overview lists the categories and Back returns to it (DiPlay's compact settings)
+        self.breakpoint(850, [(rail_scroll, "visible", False)])
+        return outer
+
+    def changed(self, key=None, value=None):
+        if key is not None:
+            self.s[key] = value
+        save_settings(self.s)
+        if self.proc:
+            self.toasts.add_toast(Adw.Toast(title=_("Changes apply to your next connection.")))
+
+    def page_title(self, content, title, subtitle):
+        content.append(label(title, "dp-page-title"))
+        sub = label(subtitle, "dp-lead")
+        sub.set_margin_top(6)
+        sub.set_margin_bottom(20)
+        content.append(sub)
+
+    def section(self, content, title, rows):
+        h = label(title, "dp-section")
+        h.set_margin_bottom(10)
+        content.append(h)
+        c = card()
+        for i, r in enumerate(rows):
+            if i:
+                sep = Gtk.Box()
+                sep.add_css_class("dp-sep")
+                c.append(sep)
+            c.append(r)
+        c.set_margin_bottom(20)
+        content.append(c)
+        return c
+
+    def row(self, title, desc, control):
+        text = vbox(4, label(title, "dp-row-title"))
+        if desc:
+            text.append(label(desc, "dp-note"))
+        text.set_hexpand(True)
+        r = hbox(16, text)
+        r.add_css_class("dp-row")
+        if control is not None:
+            control.set_valign(Gtk.Align.CENTER)
+            r.append(control)
+        return r
+
+    def switch(self, key, after=None):
+        sw = Gtk.Switch(active=bool(self.s[key]))
+
+        def on(w, _p):
+            self.changed(key, w.get_active())
+            if after:
+                after(w.get_active())
+        sw.connect("notify::active", on)
+        return sw
+
+    def choice(self, key, items, after=None):
+        dd = Gtk.DropDown.new_from_strings([lbl for _k, lbl in items])
+        keys = [k for k, _l in items]
+        dd.set_selected(keys.index(self.s[key]) if self.s[key] in keys else 0)
+
+        def on(w, _p):
+            self.changed(key, keys[w.get_selected()])
+            if after:
+                GLib.idle_add(lambda: after(keys[w.get_selected()]) and False)
+        dd.connect("notify::selected", on)
+        return dd
+
+    def summary(self, key, title, ic, text):
+        b = Gtk.Button()
+        b.add_css_class("dp-summary")
+        words = vbox(2, label(_(title), "dp-row-title"), label(_(text), "dp-note"))
+        words.set_hexpand(True)
+        b.set_child(hbox(16, icon(ic, 28), words, icon("chevron", 20)))
+        b.connect("clicked", lambda *_a: self.go("settings", key))
+        return b
+
+    def appearance_choice(self):
+        return self.choice("appearance", [("dark", _("Dark")), ("light", _("Light")), ("auto", _("Auto"))],
+                           lambda _v: (self.apply_appearance(), self.render()))
+
+    def cat_overview(self, content):
+        self.page_title(content, _("Overview"), _("The essentials for a comfortable, reliable drive."))
+        content.append(button(_("Setup guide"), click=lambda: self.go("connection")))
+        n = label(_("Choose a connection, pair your iPhone and connect."), "dp-note")
+        n.set_margin_top(6)
+        n.set_margin_bottom(20)
+        content.append(n)
+        setup = vbox(10, label(_("Your setup"), "dp-section"))
+        for key, title, ic, text in [
+                ("connection", "Connection", "connection", "Phone, cable, wireless and automatic connection"),
+                ("display", "Display", "display", "Appearance, resolution and frame rate"),
+                ("audio", "Audio", "audio", "Speaker output"),
+                ("vehicle", "Vehicle", "car", "Driving side"),
+                ("language", "Language", "language", "Choose a language for DiPlay"),
+                ("about", "About", "about", "About DiPlay"),
+                ("diagnostics", "Diagnostics", "diagnostics", "Save a local report when troubleshooting a connection")]:
+            setup.append(self.summary(key, title, ic, text))
+        setup.set_hexpand(True)
+        quick = vbox(10, label(_("Quick settings"), "dp-section"),
+                     card(self.row(_("Connect when DiPlay opens"), None, self.switch("connect_on_open")),
+                          self.row(_("Right-hand drive"), None, self.switch("rhd")),
+                          self.row(_("App appearance"), None, self.appearance_choice())))
+        quick.set_hexpand(True)
+        quick.set_valign(Gtk.Align.START)
+        cols = hbox(14, setup, quick)
+        cols.set_homogeneous(True)
+        content.append(cols)
+        self.breakpoint(1200, [(cols, "orientation", Gtk.Orientation.VERTICAL)])
+
+    def cat_connection(self, content):
+        self.page_title(content, _("Connection"), _("Phone, cable, wireless and automatic connection"))
+        self.section(content, _("Connection setup"), [
+            self.row(_("Connection setup"), _("Choose how to connect and follow the setup steps."),
+                     button(_("Open connection setup"), click=lambda: self.go("connection"))),
+            self.row(_("Choose iPhone"), self.s["phone_name"] or None, button(_("Choose iPhone"), click=self.choose_phone)),
+        ])
+        modes = [("last", _("Last used")), ("wireless", _("Wireless")), ("usb", _("USB"))]
+        self.section(content, _("Automatic connection"), [
+            self.row(_("Connect when DiPlay opens"), None, self.switch("connect_on_open")),
+            self.row(_("Default connection mode"),
+                     _("Use the default connection mode and selected iPhone when DiPlay opens. Manual connection buttons use the mode you choose."),
+                     self.choice("default_mode", modes)),
+            self.row(_("Connect when the selected iPhone reconnects"),
+                     _("Start wireless CarPlay when the selected iPhone connects over Bluetooth while DiPlay is open."),
+                     self.switch("connect_on_bt")),
+            self.row(_("Open after the car starts"), _("Opens DiPlay when you log in to this computer."),
+                     self.switch("open_at_login", set_autostart)),
+            self.row(_("Ask which iPhone"),
+                     _("For a car shared by several drivers: when more than one iPhone is paired, DiPlay asks which one to connect before wireless CarPlay starts; otherwise the last iPhone used connects after 8 s."),
+                     self.switch("ask_iphone")),
+        ])
+        self.section(content, _("Wireless connection"), [
+            self.row(_("Keep the hotspot on between connections"),
+                     _("DiPlay's Wi-Fi stays on after CarPlay ends, as a car's hotspot does, so the next connection skips its start-up. Off: it stops with CarPlay."),
+                     self.switch("keep_hotspot"))])
+        charge = [("2400", _("Normal (2.4 A)")), ("1500", _("Reduced (1.5 A)")), ("1000", _("Medium (1 A)")),
+                  ("500", _("Low (0.5 A)"))]
+        self.section(content, _("USB connection"), [
+            self.row(_("iPhone charging"),
+                     _("How much charging current DiPlay offers the iPhone over USB. If wired CarPlay drops every few seconds and the iPhone reconnects by itself, the USB port may not supply enough power: try Reduced, then Medium, then Low. Applies at the next USB connection."),
+                     self.choice("charge", charge)),
+        ])
+
+    def cat_display(self, content):
+        self.page_title(content, _("Display"), _("Appearance, resolution and frame rate"))
+        res = [("auto", "%s · %s" % (_("Auto"), stream_size("auto").replace("x", " × ")))]
+        res += [(p, "%s%% · %s" % (p, stream_size(p).replace("x", " × "))) for p in ("100", "80", "60")]
+        self.section(content, _("Display and performance"), [
+            self.row(_("App appearance"), _("Auto follows this computer’s light/dark setting. Light and Dark stay fixed."),
+                     self.appearance_choice()),
+            self.row(_("Resolution"), _("Applies at the next connection. Lower values help a slow computer."),
+                     self.choice("resolution", res)),
+            self.row(_("Frame rate"), None, self.choice("fps", [("60", "60 fps"), ("30", "30 fps")])),
+        ])
+
+    def cat_audio(self, content):
+        self.page_title(content, _("Audio"), _("Speaker output"))
+        outs = alsa_outputs()
+        if self.s["pcm"] not in [k for k, _v in outs]:
+            outs.append((self.s["pcm"], self.s["pcm"]))
+        self.section(content, _("Audio routing"), [self.row(_("Output"), None, self.choice("pcm", outs))])
+
+    def cat_vehicle(self, content):
+        self.page_title(content, _("Vehicle"), _("Driving side"))
+        self.section(content, _("CarPlay controls"), [
+            self.row(_("Right-hand drive"), _("Place CarPlay’s controls closer to the driver."), self.switch("rhd"))])
+
+    def cat_language(self, content):
+        self.page_title(content, _("Language"), _("Choose a language for DiPlay"))
+        langs = [("system", _("System default")), ("en", "English"), ("bg", "Български")]
+
+        def apply(v):
+            pick_language(v)
+            self.render()
+        self.section(content, _("Language"), [
+            self.row(_("App language"), _("System default follows the device language."), self.choice("language", langs, apply))])
+
+    def cat_about(self, content):
+        self.page_title(content, _("About"), _("About DiPlay"))
+        self.section(content, "DiPlay", [
+            self.row(_("Version"), VERSION, None),
+            self.row("DiPlay", _("Independent CarPlay receiver. Linux port of DiPlay. GPL-3.0; parts adapted from DiPlay are AGPL-3.0."), None),
+            self.row(_("Source code"), SOURCE, Gtk.LinkButton(uri=SOURCE, label="GitHub")),
+            self.row(_("Based on DiPlay"), UPSTREAM, Gtk.LinkButton(uri=UPSTREAM, label="GitHub")),
+        ])
+
+    def cat_diagnostics(self, content):
+        self.page_title(content, _("Diagnostics"), _("Save a local report when troubleshooting a connection"))
+        self.section(content, _("Diagnostics"), [vbox(
+            12, button(_("Save diagnostic report"), click=lambda: self.save_report(None)),
+            button(_("Choose save location"), click=self.choose_report_location),
+            button(_("View report"), click=lambda: self.go("report")),
+            label(_("Reports save to Downloads/DiPlay. ") +
+                  _("Nothing is sent automatically. Protocol payloads and credentials are excluded."), "dp-note"))])
+
+    # -------------------------------------------------------------- connection setup page
+    def connection_page(self, content):
+        content.append(label(_("Connection setup"), "dp-page-title"))
+        sub = label(_("Set up once. Your details stay saved for the next drive. Changes apply to your next connection."), "dp-lead")
+        sub.set_margin_top(8)
+        sub.set_margin_bottom(24)
+        content.append(sub)
+        choices = hbox(16)
+        choices.set_homogeneous(True)
+        for key, title, desc, usable in [
+                ("hotspot", _("Built-in hotspot (recommended)"),
+                 _("DiPlay makes its own Wi-Fi hotspot for the smoothest wireless CarPlay. You do not need to join it on your iPhone; DiPlay sends its details over Bluetooth. Your normal Wi-Fi stays on."), True),
+                ("p2p", _("Wi-Fi Direct"),
+                 _("For cars without a hotspot. DiPlay makes a Wi-Fi Direct group the iPhone joins; it can use 5 GHz or a quieter channel than your normal Wi-Fi, which stays on."), True),
+                ("wifi", _("Existing Wi-Fi / Same LAN"),
+                 _("Use an existing router. Keep the iPhone and this computer on the same password-protected Wi-Fi."), True)]:
+            b = Gtk.Button(sensitive=usable)
+            b.add_css_class("dp-choice")
+            inner = vbox(8, label(title, "dp-row-title"), label(desc, "dp-note"))
+            if self.s["wireless"] == key:
+                b.add_css_class("selected")
+                inner.append(label(_("Selected"), "dp-accent"))
+            inner.set_valign(Gtk.Align.START)
+            b.set_child(inner)
+            b.connect("clicked", lambda _b, k=key: (self.changed("wireless", k), self.render()))
+            choices.append(b)
+        self.breakpoint(850, [(choices, "orientation", Gtk.Orientation.VERTICAL)])
+        rows = [choices]
+        if self.s["wireless"] == "p2p":  # DiPlay's wifiDirectChannelControl
+            rows.append(self.row(_("Preferred Wi-Fi Direct channel"),
+                                 _("Auto chooses a channel for you. Manual channels depend on what your Wi-Fi card supports. Changes apply to the next Wi-Fi Direct connection."),
+                                 self.choice("p2p_channel", self.p2p_channels())))
+        self.section(content, _("1 · Choose your connection"), rows)
+        self.section(content, _("2 · Pair your iPhone"), [vbox(
+            12, label(_("Keep Bluetooth and Wi-Fi on your iPhone. Pair with this computer’s Bluetooth, then select your iPhone here."), "dp-hint"),
+            button(self.choose_title(), click=self.choose_phone),
+            button(_("Open Bluetooth"), click=open_bluetooth_settings))])
+        self.section(content, _("3 · Connect"), [vbox(
+            12, label(_("Connect, then accept the CarPlay prompt on your iPhone. An internet plan is not required."), "dp-hint"),
+            button(_("Connect phone"), primary=True, click=lambda: (self.go("home"), self.on_connect_phone())))])
+        self.section(content, _("Prefer a cable?"), [vbox(
+            12, label(_("Use a USB data cable and a USB data port. Unlock your iPhone and allow CarPlay. No hotspot setup is needed."), "dp-hint"),
+            button(_("Connect with USB"), click=lambda: (self.go("home"), self.start("usb"))))])
+
+    @staticmethod
+    def p2p_channels():
+        items = [("auto", _("Auto")), ("auto5", _("Auto") + " · 5 GHz"), ("auto2", _("Auto") + " · 2.4 GHz")]
+        items += [(str(c), _("Channel %d · %s") % (c, "5 GHz")) for c in (36, 40, 44, 48, 149, 153, 157, 161, 165)]
+        items += [(str(c), _("Channel %d · %s") % (c, "2.4 GHz")) for c in range(1, 12)]
+        return items
+
+    # -------------------------------------------------------------- report
+    def report_text(self):
+        try:
+            with open(HELPER_LOG) as f:
+                engine = f.read()
+        except OSError:
+            engine = ""
+        settings = {k: v for k, v in self.s.items() if k != "phone"}
+        return "DiPlay %s\n%s\nsettings %s\n\n== app ==\n%s\n\n== engine (%s) ==\n%s\n" % (
+            VERSION, " ".join(os.uname()), json.dumps(settings), "\n".join(self.log), HELPER_LOG, engine)
+
+    def report_page(self, content):
+        content.append(label(_("Report"), "dp-page-title"))
+        self.log_buffer = Gtk.TextBuffer()
+        self.log_buffer.set_text(self.report_text())
+        view = Gtk.TextView(buffer=self.log_buffer, editable=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                            left_margin=12, right_margin=12, top_margin=12, bottom_margin=12)
+        view.set_size_request(-1, 480)
+        c = card(view)
+        c.set_margin_top(16)
+        content.append(c)
+        b = button(_("Save diagnostic report"), click=lambda: self.save_report(None))
+        b.set_margin_top(16)
+        content.append(b)
+
+    def save_report(self, path):
+        if path is None:
+            folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or os.path.expanduser("~/Downloads")
+            folder = os.path.join(folder, "DiPlay")
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, "DiPlay-%s.txt" % time.strftime("%Y%m%d-%H%M%S"))
+        with open(path, "w") as f:
+            f.write(self.report_text())
+        self.toasts.add_toast(Adw.Toast(title=_("Report saved: %s") % path, timeout=6))
+
+    def choose_report_location(self):
+        dlg = Gtk.FileDialog(initial_name="DiPlay-%s.txt" % time.strftime("%Y%m%d-%H%M%S"))
+
+        def done(d, res):
+            try:
+                f = d.save_finish(res)
+            except GLib.Error:
+                return
+            self.save_report(f.get_path())
+        dlg.save(self, None, done)
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        if os.path.isdir(ICON_DIR):
+            Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(ICON_DIR)
+
+    def do_activate(self):
+        win = self.props.active_window or Window(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

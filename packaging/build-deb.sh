@@ -1,0 +1,80 @@
+#!/bin/sh
+# Builds diplay_<version>_<arch>.deb: the DiPlay app (menu entry, window, settings) plus the receiver.
+#   make deb            (or: packaging/build-deb.sh)
+#   sudo apt install ./diplay_*.deb
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+VERSION=${VERSION:-0.2.$(date +%Y%m%d%H%M)}
+ARCH=$(dpkg --print-architecture)
+STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
+chmod 755 "$STAGE"
+
+make diplay IMD=1
+
+APP_ID=io.github.DenisDinkov.DiPlay
+install -Dm755 diplay "$STAGE/usr/lib/diplay/diplay"
+install -Dm755 usbmuxd_carplay.so "$STAGE/usr/lib/diplay/usbmuxd_carplay.so"
+install -Dm755 packaging/diplay-helper "$STAGE/usr/lib/diplay/diplay-helper"
+install -Dm755 packaging/diplay-app "$STAGE/usr/bin/diplay-app"
+sed -i "s/@VERSION@/$VERSION/" "$STAGE/usr/bin/diplay-app"
+ln -s ../lib/diplay/diplay "$STAGE/usr/bin/diplay" # the command line program, for advanced use
+install -Dm644 mfi/certificate.p7b "$STAGE/usr/share/diplay/mfi/certificate.p7b"
+install -Dm600 mfi/identity.pk8 "$STAGE/usr/share/diplay/mfi/identity.pk8"
+install -Dm644 packaging/$APP_ID.desktop "$STAGE/usr/share/applications/$APP_ID.desktop"
+install -Dm644 packaging/$APP_ID.png "$STAGE/usr/share/icons/hicolor/192x192/apps/$APP_ID.png" # DiPlay's icon
+install -Dm644 packaging/car-button.png "$STAGE/usr/share/diplay/car-button.png" # the car button in CarPlay's dock
+for f in packaging/icons/*.svg; do install -Dm644 "$f" "$STAGE/usr/share/diplay/icons/$(basename "$f")"; done
+install -Dm644 packaging/$APP_ID.policy "$STAGE/usr/share/polkit-1/actions/$APP_ID.policy"
+install -Dm644 README.md "$STAGE/usr/share/doc/diplay/README.md"
+install -Dm644 LICENSE "$STAGE/usr/share/doc/diplay/copyright"
+
+# Library packages the two binaries link against (what dpkg-shlibdeps would find).
+LIBS=$(for f in diplay usbmuxd_carplay.so; do
+    objdump -p "$f" | awk '/NEEDED/{print $2}'
+done | sort -u | while read -r lib; do
+    path=$(ldconfig -p | awk -v l="$lib" '$1 == l {print $NF; exit}')
+    [ -n "$path" ] && dpkg -S "$(readlink -f "$path")" 2>/dev/null | head -1 | cut -d: -f1
+done | sort -u | paste -sd, - | sed 's/,/, /g')
+
+mkdir -p "$STAGE/DEBIAN"
+cat > "$STAGE/DEBIAN/control" <<CONTROL
+Package: diplay
+Version: $VERSION
+Architecture: $ARCH
+Maintainer: DiPlay for Linux <diplay@localhost>
+Section: utils
+Priority: optional
+Depends: $LIBS, usbmuxd, python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, pkexec | policykit-1, alsa-utils, iw, wpasupplicant, dnsmasq-base
+Recommends: network-manager, bluez
+Homepage: https://github.com/shihabal3amri/DiPlay
+Description: CarPlay receiver (Linux port of DiPlay)
+ Shows the iPhone's CarPlay on this computer's screen, over a USB cable or
+ wirelessly (Bluetooth + the Wi-Fi this computer is on). Start it from the
+ DiPlay entry in the applications menu.
+CONTROL
+
+cat > "$STAGE/DEBIAN/postinst" <<'POSTINST'
+#!/bin/sh
+set -e
+mkdir -p /var/lib/diplay && chmod 700 /var/lib/diplay
+command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
+command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications || true
+POSTINST
+cat > "$STAGE/DEBIAN/postrm" <<'POSTRM'
+#!/bin/sh
+set -e
+# diplay -u leaves a runtime usbmuxd drop-in in /run; take it out with the package.
+if [ -e /run/systemd/system/usbmuxd.service.d/diplay-carplay.conf ]; then
+    rm -f /run/systemd/system/usbmuxd.service.d/diplay-carplay.conf
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+if [ "$1" = purge ]; then rm -rf /var/lib/diplay; fi
+POSTRM
+chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/postrm"
+
+OUT="$ROOT/diplay_${VERSION}_${ARCH}.deb"
+dpkg-deb --root-owner-group --build "$STAGE" "$OUT" >/dev/null
+echo "built $OUT"
+echo "install:  sudo apt install $OUT"

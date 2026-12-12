@@ -24,6 +24,8 @@ static void usage(void) {
             "usage: diplay [options]\n"
             "  -m i2c:/dev/i2c-1:0x10   MFi coprocessor on I2C\n"
             "  -m local:DIR             DIR/identity.pk8 + DIR/certificate.p7b\n"
+            "  -i alsa_capture         microphone for Siri and calls (default: default; -i none turns it off)\n"
+            "  -o car_button.png -O label   the car button in CarPlay's dock (square PNG <= 192 px); it returns to the desktop\n"
             "  -n name -s state_dir -d /dev/fb0 -p alsa_pcm -t /dev/input/eventN -W w -H h -f fps -r (right-hand drive)\n"
             "wireless CarPlay, automatic (the iPhone paired over Bluetooth, both on the same password-protected Wi-Fi):\n"
             "  -a                       use the Wi-Fi this machine is on (NetworkManager) and the paired iPhone\n"
@@ -34,7 +36,29 @@ static void usage(void) {
             "  -L AA:BB:CC:DD:EE:FF     this head unit's Bluetooth address (default: hci0)\n"
             "  -I port                  test only: accept the iAP2 bootstrap over TCP instead of Bluetooth\n"
             "wired USB CarPlay (plug the iPhone in; no -S/-K/-B needed; root, make IMD=1):\n"
-            "  -u                       switch the iPhone to CarPlay mode, iAP2 over USB, AirPlay over its NCM link\n");
+            "  -u                       switch the iPhone to CarPlay mode, iAP2 over USB, AirPlay over its NCM link\n"
+            "  -c mA                    charging current offered to the iPhone over USB (2400, 1500, 1000, 500; default 2400)\n");
+}
+
+/* "Open CarPlay" in the app: the helper sends SIGUSR1. Handled on its own thread, not in a signal handler. */
+static void *show_main(void *arg) {
+    sigset_t *set = arg;
+    for (int sig; !sigwait(set, &sig);) video_show();
+    return NULL;
+}
+
+/* A square PNG for the car button: its width from the IHDR chunk. */
+static uint8_t *load_png(const char *path, size_t *len, int *px) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    static uint8_t buf[256 * 1024];
+    size_t n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    if (n < 24 || n == sizeof buf || memcmp(buf, "\x89PNG", 4)) return NULL;
+    int w = buf[16] << 24 | buf[17] << 16 | buf[18] << 8 | buf[19], h = buf[20] << 24 | buf[21] << 16 | buf[22] << 8 | buf[23];
+    if (w != h || w <= 0 || w > 192) { LOG("car button icon %s must be square, at most 192 px", path); return NULL; }
+    *len = n, *px = w;
+    return buf;
 }
 
 static int parse_mac(const char *s, uint8_t mac[6]) {
@@ -93,18 +117,22 @@ int main(int argc, char **argv) {
     static ap_config cfg = {
         .name = "DiPlay", .model = "SY-9010", .manufacturer = "Bonroad", .source_version = "950.7.1",
         .width = 1024, .height = 600, .fps = 60, .width_mm = 154, .height_mm = 90, /* 7" panel */
-        .wireless = 1, .fbdev = "/dev/fb0", .pcm = "default", .state_dir = "/var/lib/diplay",
+        .wireless = 1, .fbdev = "/dev/fb0", .pcm = "default", .mic = "default", .state_dir = "/var/lib/diplay",
     };
     static iap2_config iap = {.firmware = "1.0", .hardware = "1.0", .security = 2, .channel = 36};
+    const char *oem_icon = "/usr/share/diplay/car-button.png";
     const char *mfi_spec = NULL, *touch = NULL, *iface = NULL, *phone = NULL, *local_bt = NULL;
-    int port = 7000, iap_port = 0, same_lan = 0, c;
-    while ((c = getopt(argc, argv, "n:m:s:d:p:t:W:H:f:uarP:w:S:K:C:B:L:I:h")) != -1) {
+    int port = 7000, iap_port = 0, same_lan = 0, charge_ma = 2400, c;
+    while ((c = getopt(argc, argv, "n:m:s:d:p:i:o:O:t:W:H:f:uarP:w:S:K:C:B:L:I:c:h")) != -1) {
         switch (c) {
         case 'n': cfg.name = optarg; break;
         case 'm': mfi_spec = optarg; break;
         case 's': cfg.state_dir = optarg; break;
         case 'd': cfg.fbdev = optarg; break;
         case 'p': cfg.pcm = optarg; break;
+        case 'o': oem_icon = optarg; break;
+        case 'O': cfg.oem_label = optarg; break;
+        case 'i': cfg.mic = strcmp(optarg, "none") ? optarg : NULL; break;
         case 't': touch = optarg; break;
         case 'W': cfg.width = atoi(optarg); break;
         case 'H': cfg.height = atoi(optarg); break;
@@ -120,11 +148,22 @@ int main(int argc, char **argv) {
         case 'B': phone = optarg; break;
         case 'L': local_bt = optarg; break;
         case 'I': iap_port = atoi(optarg); break;
+        case 'c': charge_ma = atoi(optarg); break;
         default: usage(); return 2;
         }
     }
+    if (charge_ma < 0 || charge_ma > 2400) { usage(); return 2; }
     if (cfg.width <= 0 || cfg.height <= 0 || cfg.fps <= 0 || cfg.fps > 60) { usage(); return 2; }
     signal(SIGPIPE, SIG_IGN);
+    static sigset_t usr1;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &usr1, NULL); /* before any thread: only show_main receives it */
+    pthread_t show_th;
+    pthread_create(&show_th, NULL, show_main, &usr1);
+    pthread_detach(show_th);
+    if (oem_icon && *oem_icon) cfg.oem_icon = load_png(oem_icon, &cfg.oem_icon_len, &cfg.oem_icon_px);
+    if (!cfg.oem_label) cfg.oem_label = "DiPlay";
     if (identity_load(&cfg.id, cfg.state_dir)) { LOG("cannot load or create the identity in %s", cfg.state_dir); return 1; }
     airplay_device_id(&cfg);
     if (mfi_spec && !(cfg.mfi = mfi_open(mfi_spec))) return 1;
@@ -151,7 +190,7 @@ int main(int argc, char **argv) {
         if (usb_select_carplay() || usb_wait_ncm(ncm_if, sizeof ncm_if, ip_text, sizeof ip_text, mac, 30)) return 1;
         snprintf(cfg.device_id, sizeof cfg.device_id, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3],
                  mac[4], mac[5]);
-        iap.charge_ma = 2400; /* DiPlay's default offer */
+        iap.charge_ma = charge_ma; /* DiPlay: Normal 2400, Reduced 1500, Medium 1000, Low 500 */
         pthread_t th;
         pthread_create(&th, NULL, usb_main, &iap);
         pthread_detach(th);
