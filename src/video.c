@@ -49,6 +49,8 @@ struct video {
     int64_t local[META]; /* local display time by packet pts */
     AVCodecContext *dec;
     AVBufferRef *hw;     /* VA-API device, or NULL: CPU decoding */
+    uint8_t *cfg;        /* the last packet with SPS/PPS (sent once per stream), for a decoder opened later */
+    size_t cfg_len;
     int hw_used;         /* frames came from the GPU */
     int64_t dec_ns, dec_n; /* decode time per frame (with the GPU -> memory copy), under mu */
 
@@ -74,11 +76,13 @@ static void sleep_until(int64_t t) {
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
 }
 
-static int has_idr(const uint8_t *d, size_t n) {
+static int has_nal(const uint8_t *d, size_t n, int type) {
     for (size_t i = 0; i + 3 < n; i++)
-        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 && (d[i + 3] & 0x1f) == 5) return 1;
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 && (d[i + 3] & 0x1f) == type) return 1;
     return 0;
 }
+
+static int has_idr(const uint8_t *d, size_t n) { return has_nal(d, n, 5); }
 
 static int fb_open(video *v, const char *path) {
     v->fb = open(path, O_RDWR);
@@ -120,7 +124,8 @@ static struct SwsContext *scaler(const AVFrame *f, video *v) {
     av_opt_set_int(c, "dstw", v->var.xres, 0);
     av_opt_set_int(c, "dsth", v->var.yres, 0);
     av_opt_set_int(c, "dst_format", v->fbfmt, 0);
-    av_opt_set_int(c, "sws_flags", SWS_FAST_BILINEAR, 0);
+    /* bicubic: an 800x480 picture stretched to 1080p stays sharp; +0.6 ms a frame on 4 cores, +0.8 ms on one */
+    av_opt_set_int(c, "sws_flags", SWS_BICUBIC, 0);
     av_opt_set_int(c, "threads", cpu_threads(4), 0);
     if (sws_init_context(c, NULL, NULL) < 0) { sws_freeContext(c); return NULL; }
     return c;
@@ -165,6 +170,8 @@ static void blit(video *v, const AVFrame *f) {
     }
 }
 
+static void cpu_fallback(video *v);
+
 static void *decode_main(void *arg) {
     video *v = arg;
     AVPacket *pkt = av_packet_alloc();
@@ -184,6 +191,13 @@ static void *decode_main(void *arg) {
         pkt->size = (int)p.len;
         pkt->pts = seq++;
         int64_t t0 = mono_ns();
+        if (has_nal(p.data, p.len, 7)) { /* keep SPS/PPS for a decoder opened later (cpu_fallback) */
+            free(v->cfg);
+            v->cfg = p.data;
+            v->cfg_len = p.len;
+            p.data = NULL;
+            pkt->data = v->cfg;
+        }
         if (avcodec_send_packet(v->dec, pkt) < 0) fprintf(stderr, "video: decoder rejected a frame\n");
         free(p.data);
 
@@ -194,6 +208,7 @@ static void *decode_main(void *arg) {
                 if (!sw || av_hwframe_transfer_data(sw, fr, 0) < 0) {
                     av_frame_free(&sw);
                     av_frame_unref(fr);
+                    if (!v->hw_used) { cpu_fallback(v); break; } /* never once readable: this GPU cannot */
                     continue;
                 }
                 av_frame_copy_props(sw, fr);
@@ -331,6 +346,49 @@ static AVBufferRef *gpu_device(void) {
     return NULL;
 }
 
+/* H.264 decoder on the GPU when v->hw is set, else on the CPU. */
+static int open_decoder(video *v) {
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+    if (!codec || !(v->dec = avcodec_alloc_context3(codec))) { fprintf(stderr, "video: no H.264 decoder\n"); return -1; }
+    v->dec->flags |= AV_CODEC_FLAG_LOW_DELAY; /* the iPhone sends no B-frames; never hold output */
+    v->dec->thread_count = cpu_threads(4);    /* all cores up to 4 (2 on a Cortex-A7 car unit) */
+    v->dec->thread_type = FF_THREAD_SLICE;    /* frame threads would add a frame of latency each */
+    if (v->hw) {
+        v->dec->hw_device_ctx = av_buffer_ref(v->hw);
+        v->dec->get_format = pick_format;
+    }
+    if (avcodec_open2(v->dec, codec, NULL) < 0) { fprintf(stderr, "video: decoder open failed\n"); return -1; }
+    return 0;
+}
+
+/* The GPU decoded a picture that cannot be copied out (Intel i965 on Braswell: "Failed to read image from
+   surface"): every frame would be dropped and nothing shown. Decode on the CPU from here on: new decoder, the
+   stream's SPS/PPS again, queued frames dropped, and a keyframe asked for. Decode thread only. */
+static void cpu_fallback(video *v) {
+    fprintf(stderr, "video: the GPU decodes but its pictures cannot be copied out; decoding on the CPU\n");
+    avcodec_free_context(&v->dec);
+    av_buffer_unref(&v->hw);
+    v->hw_used = 0;
+    if (open_decoder(v)) return;
+    if (v->cfg) { /* prime the new decoder with SPS/PPS; its picture is not shown */
+        AVPacket *pk = av_packet_alloc();
+        AVFrame *f = av_frame_alloc();
+        if (pk && f) {
+            pk->data = v->cfg;
+            pk->size = (int)v->cfg_len;
+            avcodec_send_packet(v->dec, pk);
+            while (avcodec_receive_frame(v->dec, f) == 0) av_frame_unref(f);
+        }
+        av_packet_free(&pk);
+        av_frame_free(&f);
+    }
+    pthread_mutex_lock(&v->mu);
+    for (; v->in_n; v->in_n--, v->in_head = (v->in_head + 1) % IN_CAP) free(v->in[v->in_head].data);
+    v->wait_idr = 1;
+    pthread_mutex_unlock(&v->mu);
+    if (v->request_keyframe) v->request_keyframe(v->ctx);
+}
+
 video *video_open(const char *fbdev, int fps, void (*request_keyframe)(void *), void *ctx) {
     video *v = calloc(1, sizeof *v);
     if (!v) return NULL;
@@ -342,16 +400,8 @@ video *video_open(const char *fbdev, int fps, void (*request_keyframe)(void *), 
     pacing_delay_init(&v->delay, 3 * SEC / fps + 40 * MS);
     if (fb_open(v, fbdev) < 0) goto fail;
 
-    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
-    if (!codec || !(v->dec = avcodec_alloc_context3(codec))) { fprintf(stderr, "video: no H.264 decoder\n"); goto fail; }
-    v->dec->flags |= AV_CODEC_FLAG_LOW_DELAY; /* the iPhone sends no B-frames; never hold output */
-    v->dec->thread_count = cpu_threads(4);    /* all cores up to 4 (2 on a Cortex-A7 car unit) */
-    v->dec->thread_type = FF_THREAD_SLICE;    /* frame threads would add a frame of latency each */
-    if ((v->hw = gpu_device())) {
-        v->dec->hw_device_ctx = av_buffer_ref(v->hw);
-        v->dec->get_format = pick_format;
-    }
-    if (avcodec_open2(v->dec, codec, NULL) < 0) { fprintf(stderr, "video: decoder open failed\n"); goto fail; }
+    v->hw = gpu_device();
+    if (open_decoder(v)) goto fail;
     if (!(v->page_frame = av_frame_alloc())) goto fail;
 
     pthread_mutex_init(&v->mu, NULL);
@@ -419,6 +469,7 @@ void video_close(video *v) {
     for (; v->out_n; v->out_n--, v->out_head = (v->out_head + 1) % OUT_CAP) av_frame_free(&v->out[v->out_head].f);
     avcodec_free_context(&v->dec);
     av_buffer_unref(&v->hw);
+    free(v->cfg);
     sws_freeContext(v->sws);
     v->page_frame->data[0] = NULL; /* the framebuffer, not ours to free */
     av_frame_free(&v->page_frame);
