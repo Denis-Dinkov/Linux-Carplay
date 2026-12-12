@@ -501,8 +501,9 @@ class Window(Adw.ApplicationWindow):
                   ("diagnostics", "Diagnostics", "diagnostics")]
 
     def __init__(self, app):
-        super().__init__(application=app, title="DiPlay", default_width=1180, default_height=780)
-        self.set_size_request(400, 500)
+        # sized for a 6.5" car screen (800 x 480), the smallest DiPlay is made for
+        super().__init__(application=app, title="DiPlay", default_width=800, default_height=480)
+        self.set_size_request(360, 360)
         self.add_css_class("dp")
         self.s = load_settings()
         pick_language(self.s["language"])
@@ -521,7 +522,13 @@ class Window(Adw.ApplicationWindow):
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
         Adw.StyleManager.get_default().connect("notify::dark", lambda *_a: self.apply_appearance())
         self.toasts = Adw.ToastOverlay()
-        self.set_content(self.toasts)
+        # A flat header bar with only the window buttons: desktops without server-side decorations for GTK 4
+        # (LXQt on Lubuntu) otherwise show no close button at all
+        bar = Adw.HeaderBar(show_title=False)
+        bar.add_css_class("flat")
+        frame = Adw.ToolbarView(content=self.toasts)
+        frame.add_top_bar(bar)
+        self.set_content(frame)
         self.apply_appearance()
         self.render()
         self.connect("close-request", self.on_close)
@@ -558,7 +565,10 @@ class Window(Adw.ApplicationWindow):
 
     # -------------------------------------------------------------- pages
     def breakpoint(self, width, setters):
-        bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: %dsp" % width))
+        """width: a max-width in sp, or a whole condition ("max-height: 600sp"). When several match, libadwaita
+        applies the one added last."""
+        cond = width if isinstance(width, str) else "max-width: %dsp" % width
+        bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(cond))
         for obj, prop, value in setters:
             bp.add_setter(obj, prop, value)
         self.add_breakpoint(bp)
@@ -634,8 +644,8 @@ class Window(Adw.ApplicationWindow):
         hero = label(_("A familiar drive."), "dp-hero")
         hero.set_margin_top(12)
         hero.set_margin_bottom(10)
-        left = vbox(0, label(_("YOUR PHONE. YOUR DRIVE."), "dp-eyebrow"), hero,
-                    label(_("Your maps, music and conversations.\nCarPlay, right here on your car display."), "dp-lead"))
+        lead = label(_("Your maps, music and conversations.\nCarPlay, right here on your car display."), "dp-lead")
+        left = vbox(0, label(_("YOUR PHONE. YOUR DRIVE."), "dp-eyebrow"), hero, lead)
         left.set_hexpand(True)
         logo = Gtk.Image.new_from_icon_name(APP_ID)
         logo.set_pixel_size(96)
@@ -683,13 +693,19 @@ class Window(Adw.ApplicationWindow):
 
         top = hbox(40, left, branding)
         bottom = hbox(40, c, right)
+        gap = Gtk.Box(height_request=26)
         content.append(top)
-        content.append(Gtk.Box(height_request=26))
+        content.append(gap)
         content.append(bottom)
-        # a narrow window stacks everything in one column, as DiPlay does on a small screen
-        self.breakpoint(850, [(top, "orientation", Gtk.Orientation.VERTICAL),
-                              (bottom, "orientation", Gtk.Orientation.VERTICAL),
-                              (right, "width-request", -1), (branding, "width-request", -1)])
+        # A narrow window stacks everything in one column, as DiPlay does on a small screen; a short one (a 6.5"
+        # 800 x 480 car screen) drops the big logo and the lead text so Connect phone shows without scrolling.
+        stack = [(top, "orientation", Gtk.Orientation.VERTICAL), (bottom, "orientation", Gtk.Orientation.VERTICAL),
+                 (right, "width-request", -1), (branding, "width-request", -1)]
+        short = [(branding, "visible", False), (lead, "visible", False), (hero, "margin-top", 2),
+                 (hero, "margin-bottom", 2), (gap, "height-request", 8), (right, "width-request", 260)]
+        self.breakpoint(700, stack)
+        self.breakpoint("max-height: 600sp", short)
+        self.breakpoint("max-width: 700sp and max-height: 600sp", stack + short[:-1])
 
     def connection_hint(self):
         if self.s["wireless"] == "wifi":
@@ -1318,6 +1334,10 @@ class App(Adw.Application):
 
     def do_startup(self):
         Adw.Application.do_startup(self)
+        quit_action = Gio.SimpleAction.new("quit", None)  # Ctrl+Q / Ctrl+W: close, which also stops CarPlay
+        quit_action.connect("activate", lambda *_a: self.props.active_window and self.props.active_window.close())
+        self.add_action(quit_action)
+        self.set_accels_for_action("app.quit", ["<Control>q", "<Control>w"])
         if os.path.isdir(ICON_DIR):
             Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(ICON_DIR)
 
