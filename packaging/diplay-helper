@@ -270,6 +270,37 @@ def radio_restore():
         pass
 
 
+def scan_pause(sta):
+    """DiPlay's WifiScanPause. A background scan takes the one radio off the channel for up to a second, and the
+    access point beside the station (or the station itself, for Existing Wi-Fi) stops with it: video stalls and
+    music drops. While CarPlay runs, switch off wpa_supplicant's roaming scans (bgscan) on the current network;
+    scan_resume puts them back. wpa_supplicant applies a bgscan change to the connected network at once."""
+    st = wpa("status", iface=sta) if sta else ""
+    m = re.search(r"^id=([0-9]+)$", st, re.M)
+    if "wpa_state=COMPLETED" not in st or not m:
+        return
+    nid = m.group(1)
+    old = wpa("get_network", nid, "bgscan", iface=sta)
+    if old.startswith("FAIL"):
+        old = ""
+    with open(os.path.join(LOGDIR, "bgscan"), "w") as f:
+        json.dump({"iface": sta, "id": nid, "bgscan": old}, f)
+    r = wpa("set_network", nid, "bgscan", '""', iface=sta)
+    log("wifi: background scans paused on %s while CarPlay runs (%s)" % (sta, r or "no answer"))
+
+
+def scan_resume():
+    path = os.path.join(LOGDIR, "bgscan")
+    try:
+        with open(path) as f:
+            st = json.load(f)
+        os.remove(path)
+    except (OSError, ValueError):
+        return
+    wpa("set_network", st["id"], "bgscan", st["bgscan"] or '""', iface=st["iface"])
+    log("wifi: background scans back on %s" % st["iface"])
+
+
 def pid_alive(name):
     try:
         with open(os.path.join(LOGDIR, name)) as f:
@@ -302,12 +333,16 @@ def hotspot_up():
         raise RuntimeError("no Wi-Fi card")
     ssid, psk = hotspot_credentials()
     channel, band = station_channel(sta)
+    if pid_alive("wpa.pid"):
+        kept = network_alive(AP_IF, "AP", ssid, channel or None)  # on the road: any channel it was left on
+        if kept and (channel or kept <= 14):
+            radio_awake(AP_IF, sta)
+            log("hotspot: '%s' still up on %s, channel %d (kept from the last connection)" % (ssid, AP_IF, kept))
+            return AP_IF, ssid, psk, kept
     if not channel:
-        channel, band = 6, "bg"  # 5 GHz needs a station already there on most laptop cards (no-IR)
-    if pid_alive("wpa.pid") and network_alive(AP_IF, "AP", ssid, channel):
-        radio_awake(AP_IF, sta)
-        log("hotspot: '%s' still up on %s, channel %d (kept from the last connection)" % (ssid, AP_IF, channel))
-        return AP_IF, ssid, psk, channel
+        # Not on any Wi-Fi (in the car): the card may start an access point on 2.4 GHz only (5 GHz is no-IR
+        # without a station there), so take the quietest of 1, 6 and 11, as DiPlay's WifiChannelRanker does
+        channel, band = quietest_24_channel(sta, fresh=True), "bg"
     hotspot_down()
     mhz = 2407 + 5 * channel if band == "bg" else 5000 + 5 * channel
     iface, err = AP_IF, None
@@ -400,8 +435,12 @@ def p2p_credentials():
     return c["ssid"], c["psk"]
 
 
-def quietest_24_channel(sta):
-    """DiPlay's WifiChannelRanker: of 1, 6 and 11, the fewest access points, then the weakest loudest one."""
+def quietest_24_channel(sta, fresh=False):
+    """DiPlay's WifiChannelRanker: of 1, 6 and 11, the fewest access points, then the weakest loudest one.
+    fresh: the scan cache is empty or old (not connected), so scan those three channels first (about 0.3 s)."""
+    if sta and fresh:
+        run("ip", "link", "set", sta, "up")
+        run("iw", "dev", sta, "scan", "freq", "2412", "2437", "2462", "flush")
     out = run("iw", "dev", sta, "scan", "dump").stdout if sta else ""
     seen = {1: [], 6: [], 11: []}
     freq = None
@@ -534,6 +573,9 @@ def main():
             fail("hotspot: %s" % e)
         cmd += ["-w", iface, "-S", ssid, "-K", psk, "-C", str(channel)]
     log("helper: " + " ".join("<hidden>" if i and cmd[i - 1] == "-K" else a for i, a in enumerate(cmd)))
+    if mode != "usb":
+        scan_resume()  # a previous run that was killed
+        scan_pause(wifi_station()[0])
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             env=user_audio_env())
 
@@ -563,6 +605,7 @@ def main():
             console["n"] = int(m.group(1))
         log(line)
     code = proc.wait()
+    scan_resume()
     if mode in ("hotspot", "p2p") and opts.get("--keep") == "1" and iface != wifi_station()[0]:
         log("hotspot: kept on for the next connection")
     elif mode in ("hotspot", "p2p"):

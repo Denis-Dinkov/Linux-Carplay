@@ -1,6 +1,7 @@
 /* Decode thread -> paced render thread -> /dev/fbN.
  * Port of DiPlay's smooth-video path (AndroidMediaSink + FramePacer + PacingDelay + VideoBacklogRecovery)
- * with libavcodec instead of MediaCodec and the framebuffer instead of a SurfaceView. */
+ * with libavcodec instead of MediaCodec and the framebuffer instead of a SurfaceView. Like MediaCodec, the
+ * GPU decodes when it can (VA-API: Intel, AMD); otherwise the CPU does. */
 #include "video.h"
 #include "pacer.h"
 #include "audio.h"
@@ -8,6 +9,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/opt.h>
 #include <libswscale/swscale.h>
 #include <linux/fb.h>
 #include <pthread.h>
@@ -45,6 +48,9 @@ struct video {
     pacing_delay delay;  /* decode thread only */
     int64_t local[META]; /* local display time by packet pts */
     AVCodecContext *dec;
+    AVBufferRef *hw;     /* VA-API device, or NULL: CPU decoding */
+    int hw_used;         /* frames came from the GPU */
+    int64_t dec_ns, dec_n; /* decode time per frame (with the GPU -> memory copy), under mu */
 
     int fb;
     uint8_t *fbmem;
@@ -55,6 +61,8 @@ struct video {
     enum AVPixelFormat fbfmt;
     struct SwsContext *sws;
     int sws_w, sws_h, sws_fmt;
+    AVFrame *page_frame; /* the framebuffer page as a frame, for sws_scale_frame */
+    int64_t draw_ns, draw_n; /* render thread only */
 
     /* stats, under mu */
     int rx, shown, late, dropped;
@@ -96,18 +104,55 @@ static int fb_open(video *v, const char *path) {
     return 0;
 }
 
+static int cpu_threads(int most) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n < 1 ? 1 : n > most ? most : (int)n;
+}
+
+/* Colour conversion and scaling into the framebuffer, in slices on up to 4 cores (one core needs ~4 ms for a
+   1080p frame: a quarter of a 60 fps frame time). */
+static struct SwsContext *scaler(const AVFrame *f, video *v) {
+    struct SwsContext *c = sws_alloc_context();
+    if (!c) return NULL;
+    av_opt_set_int(c, "srcw", f->width, 0);
+    av_opt_set_int(c, "srch", f->height, 0);
+    av_opt_set_int(c, "src_format", f->format, 0);
+    av_opt_set_int(c, "dstw", v->var.xres, 0);
+    av_opt_set_int(c, "dsth", v->var.yres, 0);
+    av_opt_set_int(c, "dst_format", v->fbfmt, 0);
+    av_opt_set_int(c, "sws_flags", SWS_FAST_BILINEAR, 0);
+    av_opt_set_int(c, "threads", cpu_threads(4), 0);
+    if (sws_init_context(c, NULL, NULL) < 0) { sws_freeContext(c); return NULL; }
+    return c;
+}
+
+static void keep_page(void *opaque, uint8_t *data) { (void)opaque, (void)data; }
+
 static void blit(video *v, const AVFrame *f) {
     if (!v->sws || f->width != v->sws_w || f->height != v->sws_h || f->format != v->sws_fmt) {
         sws_freeContext(v->sws);
-        v->sws = sws_getContext(f->width, f->height, f->format, (int)v->var.xres, (int)v->var.yres, v->fbfmt,
-                                SWS_FAST_BILINEAR, NULL, NULL, NULL);
+        v->sws = scaler(f, v);
         v->sws_w = f->width, v->sws_h = f->height, v->sws_fmt = f->format;
         if (!v->sws) { fprintf(stderr, "video: no scaler for %dx%d fmt %d\n", f->width, f->height, f->format); return; }
     }
     int next = v->pages > 1 ? !v->page : 0;
-    uint8_t *dst[4] = {v->fbmem + (size_t)next * v->page_bytes};
-    int stride[4] = {(int)v->fix.line_length};
-    sws_scale(v->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, dst, stride);
+    AVFrame *dst = v->page_frame;
+    dst->format = v->fbfmt;
+    dst->width = (int)v->var.xres;
+    dst->height = (int)v->var.yres;
+    dst->data[0] = v->fbmem + (size_t)next * v->page_bytes;
+    dst->linesize[0] = (int)v->fix.line_length;
+    /* sws_scale_frame writes into a destination only when it has a buffer; without one it allocates its own
+       and the screen never changes. Wrap the page (nothing to free: it is the mapped framebuffer). */
+    dst->buf[0] = av_buffer_create(dst->data[0], v->page_bytes, keep_page, NULL, 0);
+    int r = dst->buf[0] ? sws_scale_frame(v->sws, dst, f) : -1;
+    av_buffer_unref(&dst->buf[0]);
+    if (r < 0 || dst->data[0] != v->fbmem + (size_t)next * v->page_bytes) {
+        dst->data[0] = v->fbmem + (size_t)next * v->page_bytes;
+        uint8_t *d[4] = {dst->data[0]};
+        int stride[4] = {dst->linesize[0]};
+        sws_scale(v->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, d, stride);
+    }
     if (v->pages > 1) {
         v->var.yoffset = (uint32_t)next * v->var.yres;
         if (ioctl(v->fb, FBIOPAN_DISPLAY, &v->var) == 0) v->page = next;
@@ -138,10 +183,26 @@ static void *decode_main(void *arg) {
         pkt->data = p.data;
         pkt->size = (int)p.len;
         pkt->pts = seq++;
+        int64_t t0 = mono_ns();
         if (avcodec_send_packet(v->dec, pkt) < 0) fprintf(stderr, "video: decoder rejected a frame\n");
         free(p.data);
 
         while (avcodec_receive_frame(v->dec, fr) == 0) {
+            if (fr->format == AV_PIX_FMT_VAAPI) {
+                /* The picture is in GPU memory; the framebuffer is drawn by the CPU, so copy it out (NV12). */
+                AVFrame *sw = av_frame_alloc();
+                if (!sw || av_hwframe_transfer_data(sw, fr, 0) < 0) {
+                    av_frame_free(&sw);
+                    av_frame_unref(fr);
+                    continue;
+                }
+                av_frame_copy_props(sw, fr);
+                av_frame_unref(fr);
+                av_frame_move_ref(fr, sw);
+                av_frame_free(&sw);
+                if (!v->hw_used) fprintf(stderr, "video: decoding on the GPU (VA-API)\n");
+                v->hw_used = 1;
+            }
             int64_t now = mono_ns(), target = 0;
             int64_t loc = fr->pts == AV_NOPTS_VALUE ? 0 : v->local[fr->pts % META];
             if (loc) {
@@ -154,6 +215,9 @@ static void *decode_main(void *arg) {
             while (v->out_n == OUT_CAP && !v->stop) pthread_cond_wait(&v->out_space, &v->mu);
             if (v->stop) { pthread_mutex_unlock(&v->mu); av_frame_free(&c); goto done; }
             v->out[(v->out_head + v->out_n++) % OUT_CAP] = (ready){c, target, v->delay.nanos};
+            v->dec_ns += now - t0;
+            v->dec_n++;
+            t0 = now;
             pthread_cond_signal(&v->out_cv);
             pthread_mutex_unlock(&v->mu);
         }
@@ -256,7 +320,10 @@ static void *render_main(void *arg) {
         if (!late) sleep_until(r.target);
         if (!screen_hidden) {
             vt_take(); /* only once a picture exists: never a black console waiting for CarPlay */
+            int64_t t0 = mono_ns();
             blit(v, r.f);
+            v->draw_ns += mono_ns() - t0;
+            v->draw_n++;
         }
         av_frame_free(&r.f);
 
@@ -266,15 +333,52 @@ static void *render_main(void *arg) {
         now = mono_ns();
         if (now - v->stats_at >= 5 * SEC) {
             double secs = (double)(now - v->stats_at) / SEC;
-            fprintf(stderr, "video stats rx=%.1ffps shown=%.1ffps late=%d dropped=%d maxGap=%lldms delay=%lldms\n",
+            fprintf(stderr, "video stats rx=%.1ffps shown=%.1ffps late=%d dropped=%d maxGap=%lldms delay=%lldms "
+                    "decode=%.1fms(%s) draw=%.1fms\n",
                     v->rx / secs, v->shown / secs, v->late, v->dropped, (long long)(v->max_gap / MS),
-                    (long long)(r.delay / MS));
+                    (long long)(r.delay / MS), v->dec_n ? (double)v->dec_ns / v->dec_n / MS : 0.0,
+                    v->hw_used ? "gpu" : "cpu", v->draw_n ? (double)v->draw_ns / v->draw_n / MS : 0.0);
             v->rx = v->shown = v->late = v->dropped = 0;
+            v->dec_ns = v->dec_n = v->draw_ns = v->draw_n = 0;
             v->max_gap = 0;
             v->stats_at = now;
         }
         pthread_mutex_unlock(&v->mu);
     }
+    return NULL;
+}
+
+/* The GPU's format when the decoder offers it, else the first software one (libavcodec then decodes on the
+   CPU by itself, e.g. a profile the GPU does not support). */
+static enum AVPixelFormat pick_format(AVCodecContext *c, const enum AVPixelFormat *fmts) {
+    enum AVPixelFormat sw = AV_PIX_FMT_NONE;
+    for (const enum AVPixelFormat *f = fmts; *f != AV_PIX_FMT_NONE; f++) {
+        if (*f == AV_PIX_FMT_VAAPI && c->hw_device_ctx) return *f;
+        if (sw == AV_PIX_FMT_NONE && *f != AV_PIX_FMT_VAAPI) sw = *f;
+    }
+    return sw;
+}
+
+/* A VA-API device on the first render node whose driver loads (on a laptop with Intel and NVIDIA graphics:
+   the Intel one; NVIDIA's own driver has no VA-API). DIPLAY_HWDEC=0 forces the CPU. */
+static AVBufferRef *gpu_device(void) {
+    const char *env = getenv("DIPLAY_HWDEC");
+    if (env && !strcmp(env, "0")) return NULL;
+    av_log_set_level(AV_LOG_QUIET); /* libva prints its search for drivers */
+    for (int i = 128; i < 136; i++) {
+        char node[32];
+        AVBufferRef *hw = NULL;
+        snprintf(node, sizeof node, "/dev/dri/renderD%d", i);
+        if (access(node, R_OK | W_OK)) continue;
+        if (av_hwdevice_ctx_create(&hw, AV_HWDEVICE_TYPE_VAAPI, node, NULL, 0) == 0) {
+            av_log_set_level(AV_LOG_ERROR);
+            fprintf(stderr, "video: GPU decoding available on %s\n", node);
+            return hw;
+        }
+    }
+    av_log_set_level(AV_LOG_ERROR);
+    fprintf(stderr, "video: no VA-API GPU decoder (install intel-media-va-driver or mesa-va-drivers); "
+                    "decoding on the CPU\n");
     return NULL;
 }
 
@@ -292,9 +396,14 @@ video *video_open(const char *fbdev, int fps, void (*request_keyframe)(void *), 
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
     if (!codec || !(v->dec = avcodec_alloc_context3(codec))) { fprintf(stderr, "video: no H.264 decoder\n"); goto fail; }
     v->dec->flags |= AV_CODEC_FLAG_LOW_DELAY; /* the iPhone sends no B-frames; never hold output */
-    v->dec->thread_count = 2;                 /* Cortex-A7 x2 */
+    v->dec->thread_count = cpu_threads(4);    /* all cores up to 4 (2 on a Cortex-A7 car unit) */
     v->dec->thread_type = FF_THREAD_SLICE;    /* frame threads would add a frame of latency each */
+    if ((v->hw = gpu_device())) {
+        v->dec->hw_device_ctx = av_buffer_ref(v->hw);
+        v->dec->get_format = pick_format;
+    }
     if (avcodec_open2(v->dec, codec, NULL) < 0) { fprintf(stderr, "video: decoder open failed\n"); goto fail; }
+    if (!(v->page_frame = av_frame_alloc())) goto fail;
 
     pthread_mutex_init(&v->mu, NULL);
     pthread_cond_init(&v->in_cv, NULL);
@@ -307,6 +416,8 @@ video *video_open(const char *fbdev, int fps, void (*request_keyframe)(void *), 
     return v;
 fail:
     avcodec_free_context(&v->dec);
+    av_buffer_unref(&v->hw);
+    av_frame_free(&v->page_frame);
     if (v->fbmem) munmap(v->fbmem, v->fblen);
     if (v->fb >= 0) close(v->fb);
     free(v);
@@ -358,7 +469,10 @@ void video_close(video *v) {
     for (; v->in_n; v->in_n--, v->in_head = (v->in_head + 1) % IN_CAP) free(v->in[v->in_head].data);
     for (; v->out_n; v->out_n--, v->out_head = (v->out_head + 1) % OUT_CAP) av_frame_free(&v->out[v->out_head].f);
     avcodec_free_context(&v->dec);
+    av_buffer_unref(&v->hw);
     sws_freeContext(v->sws);
+    v->page_frame->data[0] = NULL; /* the framebuffer, not ours to free */
+    av_frame_free(&v->page_frame);
     munmap(v->fbmem, v->fblen);
     close(v->fb);
     free(v);

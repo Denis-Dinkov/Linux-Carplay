@@ -351,7 +351,7 @@
 | WifiP2pChannels | 55 | готово | diplay-helper --channel + diplay-app |
 | WifiP2pGroupManager | 971 | готово | packaging/diplay-helper p2p_up (wpa_supplicant P2P GO, legacy WPA2) |
 | WifiP2pLegacyChannels | 84 | готово | diplay-helper (5 GHz, после 2.4 GHz) |
-| WifiScanPause | 183 | липсва | пауза на Wi-Fi търсенето по време на Wi-Fi Direct (NetworkManager) |
+| WifiScanPause | 183 | частично | diplay-helper scan_pause: изключва фоновото търсене (bgscan) на свързаната мрежа, докато върви CarPlay; без домашна мрежа NetworkManager още търси |
 | WifiScanPauseMain | 148 | покрито от Linux | Android рамка; на Linux: diplay-helper, ядрото, root |
 | WifiScanPauseSession | 89 | покрито от Linux | Android рамка; на Linux: diplay-helper, ядрото, root |
 | WifiStationWatch | 155 | липсва | смяна на Wi-Fi по време на USB |
@@ -388,7 +388,7 @@
 | AmbientMusicEnvelope | 100 | липсва |  |
 | AmbientMusicSettings | 52 | липсва |  |
 | AmbientPhonePlaybackState | 28 | липсва |  |
-| AndroidMediaSink | 3102 | частично | src/video.c + audio.c (ALSA, fbdev) |
+| AndroidMediaSink | 3102 | частично | src/video.c + audio.c (ALSA, fbdev); декодиране на GPU през VA-API като MediaCodec, иначе на CPU |
 | AudioBufferProgress | 22 | покрито от Linux | AudioTrack (на Linux не е нужно) |
 | AudioChannelMapping | 101 | частично | src/audio.c: един ALSA изход |
 | CallSpeaker | 35 | липсва | разговори: звуков режим, бутони → PipeWire на Linux |

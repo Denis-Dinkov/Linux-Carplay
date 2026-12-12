@@ -47,7 +47,7 @@ Maintainer: DiPlay for Linux <diplay@localhost>
 Section: utils
 Priority: optional
 Depends: $LIBS, usbmuxd, python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, pkexec | policykit-1, alsa-utils, iw, wpasupplicant, dnsmasq-base
-Recommends: network-manager, bluez
+Recommends: network-manager, bluez, intel-media-va-driver | mesa-va-drivers | va-driver-all
 Homepage: https://github.com/shihabal3amri/DiPlay
 Description: CarPlay receiver (Linux port of DiPlay)
  Shows the iPhone's CarPlay on this computer's screen, over a USB cable or
