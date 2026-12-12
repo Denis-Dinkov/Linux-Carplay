@@ -171,7 +171,7 @@ def hotspot_down():
         run("iw", "dev", AP_IF, "del")
 
 
-def ap_wpa_supplicant(iface, ssid, psk, mhz):
+def ap_wpa_supplicant(iface, ssid, psk, mhz, sta=None):
     """Access point on our own interface, run by wpa_supplicant (NetworkManager does not take a virtual
     interface it did not create); addresses by dnsmasq. No gateway is handed out, so the iPhone keeps
     mobile data for the internet and uses this network for CarPlay only, as on a car's hotspot."""
@@ -183,7 +183,9 @@ def ap_wpa_supplicant(iface, ssid, psk, mhz):
                 ' pairwise=CCMP\n group=CCMP\n psk="%s"\n}\n' % (esc(ssid), mhz, esc(psk)))
     run("ip", "link", "set", iface, "up")
     wlog = os.path.join(LOGDIR, "wpa.log")
-    for attempt in (1, 2):
+    for attempt in (1, 2, 3, 4):
+        if sta:
+            run("iw", "dev", sta, "scan", "abort")  # a scan in progress makes the card refuse a second interface
         r = run("wpa_supplicant", "-B", "-i", iface, "-D", "nl80211", "-c", conf, "-P", os.path.join(LOGDIR, "wpa.pid"),
                 "-f", wlog)
         if not r.returncode:
@@ -195,7 +197,7 @@ def ap_wpa_supplicant(iface, ssid, psk, mhz):
         log("hotspot: wpa_supplicant failed (attempt %d): %s %s" % (attempt, r.stdout.strip(), tail))
         kill_pidfile(os.path.join(LOGDIR, "wpa.pid"))
         run("ip", "link", "set", iface, "down")
-        time.sleep(0.5)
+        time.sleep(1.0)  # "Device or resource busy": the card is still busy (Wi-Fi just switched on, a scan)
         run("ip", "link", "set", iface, "up")
     else:
         raise RuntimeError("wpa_supplicant could not start the access point")
@@ -333,6 +335,14 @@ def hotspot_up():
         raise RuntimeError("no Wi-Fi card")
     ssid, psk = hotspot_credentials()
     channel, band = station_channel(sta)
+    for _ in range(32):
+        # Wi-Fi just switched on and NetworkManager is still joining the home network: wait (up to 8 s), or the
+        # access point would start on another channel and lose it again a moment later
+        state = run("nmcli", "-g", "GENERAL.STATE", "device", "show", sta).stdout
+        if channel or "connecting" not in state:
+            break
+        time.sleep(0.25)
+        channel, band = station_channel(sta)
     if pid_alive("wpa.pid"):
         kept = network_alive(AP_IF, "AP", ssid, channel or None)  # on the road: any channel it was left on
         if kept and (channel or kept <= 14):
@@ -351,7 +361,7 @@ def hotspot_up():
         run("ip", "link", "set", AP_IF, "address", local_mac(sta))
         log("hotspot: access point %s beside %s on channel %d" % (AP_IF, sta, channel))
         try:
-            ap_wpa_supplicant(AP_IF, ssid, psk, mhz)
+            ap_wpa_supplicant(AP_IF, ssid, psk, mhz, sta)
         except RuntimeError as e:
             err = str(e)
             log("hotspot: %s" % err)
@@ -576,7 +586,9 @@ def main():
     log("helper: " + " ".join("<hidden>" if i and cmd[i - 1] == "-K" else a for i, a in enumerate(cmd)))
     if mode != "usb":
         scan_resume()  # a previous run that was killed
-        scan_pause(wifi_station()[0])
+        sta = wifi_station()[0]
+        if iface != sta:  # not when the access point runs on the card itself: no station to keep quiet
+            scan_pause(sta)
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             env=user_audio_env())
 

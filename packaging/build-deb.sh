@@ -55,12 +55,17 @@ Description: CarPlay receiver (Linux port of DiPlay)
  DiPlay entry in the applications menu.
 CONTROL
 
+# NetworkManager must leave DiPlay's access point interface alone: it grabbed it the moment it appeared and
+# the card then refused to bring it up ("Device or resource busy").
+install -d "$STAGE/etc/NetworkManager/conf.d"
+printf '[keyfile]\nunmanaged-devices=interface-name:diplayap\n' > "$STAGE/etc/NetworkManager/conf.d/90-diplay.conf"
 cat > "$STAGE/DEBIAN/postinst" <<'POSTINST'
 #!/bin/sh
 set -e
 mkdir -p /var/lib/diplay && chmod 700 /var/lib/diplay
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
 command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications || true
+command -v nmcli >/dev/null && nmcli general reload conf >/dev/null 2>&1 || true
 POSTINST
 cat > "$STAGE/DEBIAN/postrm" <<'POSTRM'
 #!/bin/sh
