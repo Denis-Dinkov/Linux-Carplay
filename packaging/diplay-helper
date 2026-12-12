@@ -426,7 +426,12 @@ def hotspot_up():
     iface, err = AP_IF, None
     if "unmanaged" in run("nmcli", "-g", "GENERAL.STATE", "device", "show", sta).stdout:
         run("ip", "link", "set", sta, "down")  # the card is DiPlay's: an idle station made it refuse the AP (busy)
-    if run("iw", "phy", phy, "interface", "add", AP_IF, "type", "__ap").returncode == 0:
+    # an access point beside the station needs a combination that allows both (Intel AX2xx: yes; Realtek
+    # RTL8723BE: no combinations at all, and every attempt only cost seconds before the fallback below)
+    beside = re.search(r"#\{[^}]*\bAP\b", run("iw", "phy", phy, "info").stdout)
+    if not beside:
+        log("hotspot: %s cannot run an access point beside its Wi-Fi; using the card itself" % phy)
+    if beside and run("iw", "phy", phy, "interface", "add", AP_IF, "type", "__ap").returncode == 0:
         run("nmcli", "device", "set", AP_IF, "managed", "no")
         run("ip", "link", "set", AP_IF, "address", local_mac(sta))
         log("hotspot: access point %s beside %s on channel %d" % (AP_IF, sta, channel))
