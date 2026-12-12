@@ -57,7 +57,7 @@ static snd_pcm_t *open_playback(const char *device) {
     int err = snd_pcm_open(&pcm, device, SND_PCM_STREAM_PLAYBACK, 0);
     if (err < 0) { fprintf(stderr, "audio: open %s: %s\n", device, snd_strerror(err)); return NULL; }
     /* Short hardware buffer: the jitter buffers live in the per-stream rings. */
-    if ((err = snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, RATE, 1, 100000)) < 0) {
+    if ((err = snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, RATE, 1, 50000)) < 0) {
         fprintf(stderr, "audio: %s: %s\n", device, snd_strerror(err));
         snd_pcm_close(pcm);
         return NULL;
@@ -107,11 +107,7 @@ static void *mixer_main(void *arg) {
             }
             a->head = (a->head + n) % a->cap;
             a->count -= n;
-            if (n < PERIOD) { /* ran dry: refill to the start level, 100 ms deeper each time, up to +500 ms (Wi-Fi bursts at the start) */
-                a->playing = 0;
-                a->underruns++;
-                if (a->start + RATE / 10 <= a->cap - RATE / 2) a->start += RATE / 10;
-            }
+            if (n < PERIOD) { a->playing = 0; a->underruns++; } /* ran dry: refill to the start level */
         }
         pthread_mutex_unlock(&mix.mu);
         for (int k = 0; k < PERIOD * 2; k++) out[k] = (int16_t)(acc[k] > 32767 ? 32767 : acc[k] < -32768 ? -32768 : acc[k]);
@@ -223,7 +219,7 @@ void audio_packet(audio *a, uint16_t seq, const int16_t *pcm, int frames) {
     push(a, p, n);
     /* Lag guard: a backlog far above the start level (a burst that never drained, or a slow sound card
      * clock) is dropped back to the start level, so latency stays bounded. */
-    size_t limit = a->start + RATE / 2;
+    size_t limit = a->start + RATE / 5; /* DiPlay's MediaAudioBuffer: 200 ms of headroom above the start level */
     if (a->playing && a->count > limit) {
         size_t drop = a->count - a->start;
         a->head = (a->head + drop) % a->cap;
