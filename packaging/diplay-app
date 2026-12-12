@@ -139,6 +139,8 @@ BG = {
     "Auto follows this computer’s light/dark setting. Light and Dark stay fixed.":
         "Автоматично следва светлия/тъмния режим на компютъра. Светъл и Тъмен са фиксирани.",
     "Resolution": "Резолюция", "Frame rate": "Кадри в секунда",
+    "7–9″ car screen": "екран 7–9″ в кола",
+    "6.5–7″ car screen, the least Wi-Fi traffic": "екран 6.5–7″ в кола, най-малко трафик по Wi-Fi",
     "Applies at the next connection. Lower values help a slow computer.":
         "Важи при следващото свързване. По-ниски стойности помагат на бавен компютър.",
     "Audio routing": "Насочване на звука", "Output": "Изход",
@@ -1160,7 +1162,10 @@ class Window(Adw.ApplicationWindow):
     def cat_display(self, content):
         self.page_title(content, _("Display"), _("Appearance, resolution and frame rate"))
         res = [("auto", "%s · %s" % (_("Auto"), stream_size("auto").replace("x", " × ")))]
-        res += [(p, "%s%% · %s" % (p, stream_size(p).replace("x", " × "))) for p in ("100", "80", "60")]
+        res += [(p, "%s%% · %s" % (p, stream_size(p).replace("x", " × "))) for p in ("100", "80", "60", "50")]
+        # Fixed sizes of car screens: less picture is less Wi-Fi traffic and less work for a slow computer.
+        res += [("1024x600", "1024 × 600 · %s" % _("7–9″ car screen")),
+                ("800x480", "800 × 480 · %s" % _("6.5–7″ car screen, the least Wi-Fi traffic"))]
         self.section(content, _("Display and performance"), [
             self.row(_("App appearance"), _("Auto follows this computer’s light/dark setting. Light and Dark stay fixed."),
                      self.appearance_choice()),

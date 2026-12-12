@@ -65,6 +65,7 @@ test_proto: tests/test_proto.c tests/ui_stub.c src/usb.c $(PROTO) $(IAP2)
 test: test_pacer test_proto
 	./test_pacer
 	./test_proto
+	python3 -I tests/test_helper_wifi.py
 
 # The installable app: diplay_<version>_<arch>.deb (menu entry, window, settings). sudo apt install ./diplay_*.deb
 deb:

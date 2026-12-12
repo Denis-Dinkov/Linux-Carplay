@@ -172,7 +172,28 @@ def hotspot_down():
         run("iw", "dev", AP_IF, "del")
 
 
-def ap_wpa_supplicant(iface, ssid, psk, mhz, sta=None):
+def free_5ghz_channels(phy):
+    """5 GHz channels the card may start a network on by itself: listed without "no IR", radar or disabled (an
+    Intel AX201 under country BG: 149-165). Many cards list none; 5 GHz is then possible only beside a
+    5 GHz home network, on its channel."""
+    chans = []
+    for line in run("iw", "phy", phy, "info").stdout.splitlines():
+        m = re.search(r"\* (5\d{3})\.\d MHz \[(\d+)\]", line)
+        if m and 5150 <= int(m.group(1)) <= 5895 and not re.search(r"no IR|radar|disabled", line):
+            chans.append(int(m.group(2)))
+    return chans
+
+
+def vht80_center(ch, allowed):
+    """Centre frequency (MHz) of the 80 MHz block that starts at channel ch, when all four of its channels are
+    allowed; else 0 (the access point then runs 20 MHz wide)."""
+    for start in (36, 52, 100, 116, 132, 149):
+        if ch == start and all(start + 4 * i in allowed for i in range(4)):
+            return 5000 + 5 * (start + 6)
+    return 0
+
+
+def ap_wpa_supplicant(iface, ssid, psk, mhz, sta=None, center=0):
     """Access point on our own interface, run by wpa_supplicant (NetworkManager does not take a virtual
     interface it did not create); addresses by dnsmasq. No gateway is handed out, so the iPhone keeps
     mobile data for the internet and uses this network for CarPlay only, as on a car's hotspot."""
@@ -180,8 +201,10 @@ def ap_wpa_supplicant(iface, ssid, psk, mhz, sta=None):
     esc = lambda v: v.replace("\\", "\\\\").replace('"', '\\"')
     fd = os.open(conf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        f.write('network={\n ssid="%s"\n mode=2\n frequency=%d\n key_mgmt=WPA-PSK\n proto=RSN\n'
-                ' pairwise=CCMP\n group=CCMP\n psk="%s"\n}\n' % (esc(ssid), mhz, esc(psk)))
+        wide = (" ht40=1\n vht=1\n he=1\n max_oper_chwidth=1\n vht_center_freq1=%d\n" % center) if center else ""
+        f.write('network={\n ssid="%s"\n mode=2\n frequency=%d\n' % (esc(ssid), mhz) + wide +
+                ' key_mgmt=WPA-PSK\n proto=RSN\n'
+                ' pairwise=CCMP\n group=CCMP\n psk="%s"\n}\n' % esc(psk))
     run("ip", "link", "set", iface, "up")
     wlog = os.path.join(LOGDIR, "wpa.log")
     for attempt in (1, 2, 3, 4):
@@ -378,17 +401,25 @@ def hotspot_up():
         with open(os.path.join(LOGDIR, "unmanaged"), "w") as f:
             f.write(sta)  # station_restore reconnects it, also when the access point falls back to the card
         channel, band = 0, None
+    free5 = free_5ghz_channels(phy)
     if pid_alive("wpa.pid"):
         kept = network_alive(AP_IF, "AP", ssid, channel or None)  # on the road: any channel it was left on
-        if kept and (channel or kept <= 14):
+        if kept and (channel or kept <= 14 or kept in free5):
             if not channel:
                 station_quiet(sta)
             radio_awake(AP_IF, sta)
             log("hotspot: '%s' still up on %s, channel %d (kept from the last connection)" % (ssid, AP_IF, kept))
             return AP_IF, ssid, psk, kept
+    center = 0
+    if not channel and free5:
+        # 5 GHz on its own, as a car's head unit runs CarPlay: no Bluetooth on the band, wide channels. The first
+        # channel that opens a whole 80 MHz block, else the first allowed one at 20 MHz.
+        channel = next((c for c in free5 if vht80_center(c, free5)), free5[0])
+        band, center = "a", vht80_center(channel, free5)
+        log("hotspot: this card may start 5 GHz networks on channels %s" % ",".join(map(str, free5)))
     if not channel:
-        # Not on any Wi-Fi (in the car): the card may start an access point on 2.4 GHz only (5 GHz is no-IR
-        # without a station there), so take the quietest of 1, 6 and 11, as DiPlay's WifiChannelRanker does
+        # 5 GHz only beside a 5 GHz home network on this card (no-IR): take the quietest of 2.4 GHz channels 1, 6
+        # and 11, as DiPlay's WifiChannelRanker does
         channel, band = quietest_24_channel(sta, fresh=True), "bg"
     hotspot_down()
     mhz = 2407 + 5 * channel if band == "bg" else 5000 + 5 * channel
@@ -400,7 +431,15 @@ def hotspot_up():
         run("ip", "link", "set", AP_IF, "address", local_mac(sta))
         log("hotspot: access point %s beside %s on channel %d" % (AP_IF, sta, channel))
         try:
-            ap_wpa_supplicant(AP_IF, ssid, psk, mhz, sta)
+            try:
+                ap_wpa_supplicant(AP_IF, ssid, psk, mhz, sta, center)
+            except RuntimeError as e:
+                if not center:
+                    raise
+                log("hotspot: 80 MHz did not start (%s); trying 20 MHz" % e)
+                kill_pidfile(os.path.join(LOGDIR, "wpa.pid"))
+                center = 0
+                ap_wpa_supplicant(AP_IF, ssid, psk, mhz, sta)
         except RuntimeError as e:
             err = str(e)
             log("hotspot: %s" % err)
@@ -420,7 +459,8 @@ def hotspot_up():
     if iface == AP_IF and not station_channel(sta)[0]:
         station_quiet(sta)  # after the access point: the fallback on the card itself needs NetworkManager
     radio_awake(iface, sta)
-    log("hotspot: '%s' up on %s, channel %d (%s GHz), %s" % (ssid, iface, channel, "2.4" if band == "bg" else "5", AP_ADDR))
+    log("hotspot: '%s' up on %s, channel %d (%s GHz%s), %s" % (ssid, iface, channel, "2.4" if band == "bg" else "5",
+                                                            ", 80 MHz" if center else "", AP_ADDR))
     return iface, ssid, psk, channel
 
 
