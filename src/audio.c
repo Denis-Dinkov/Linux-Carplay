@@ -128,6 +128,9 @@ static void *mixer_main(void *arg) {
 }
 
 static int mixer_open(const char *device) {
+    /* Bluetooth speakers stay with the desktop's sound server on the console too (no card for logind to take) */
+    const char *env = getenv("DIPLAY_CONSOLE_AUDIO");
+    if (env && *env) console_device = env;
     snprintf(mix.device, sizeof mix.device, "%s", device);
     mix.on_console = console_wanted;
     if (!(mix.pcm = open_playback(mix.on_console ? console_device : device)) && mix.on_console) {

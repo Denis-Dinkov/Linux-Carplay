@@ -16,6 +16,7 @@ Everything is also written to /run/diplay/diplay.log (readable by the user) for 
 """
 import json
 import os
+import pwd
 import re
 import secrets
 import signal
@@ -434,6 +435,11 @@ def user_audio_env():
             if os.path.exists(run_dir + "/pulse/native"):
                 env["PULSE_SERVER"] = "unix:%s/pulse/native" % run_dir
             log("helper: sound through the session of user %s" % uid)
+            sink = run("runuser", "-u", pwd.getpwuid(int(uid)).pw_name, "--", "env", "XDG_RUNTIME_DIR=" + run_dir,
+                       "wpctl", "inspect", "@DEFAULT_AUDIO_SINK@").stdout
+            if "bluez5" in sink:
+                env["DIPLAY_CONSOLE_AUDIO"] = "default"  # Bluetooth: no sound card for logind to take away
+                log("helper: sound to the Bluetooth speaker, also while CarPlay is on screen")
     return env
 
 

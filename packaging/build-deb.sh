@@ -60,6 +60,11 @@ CONTROL
 install -d -m 755 "$STAGE/etc" "$STAGE/etc/NetworkManager" "$STAGE/etc/NetworkManager/conf.d"
 printf '[keyfile]\nunmanaged-devices=interface-name:diplayap\n' > "$STAGE/etc/NetworkManager/conf.d/90-diplay.conf"
 chmod 644 "$STAGE/etc/NetworkManager/conf.d/90-diplay.conf"
+# While CarPlay owns a console the desktop session is inactive, and WirePlumber would drop Bluetooth speakers.
+install -d -m 755 "$STAGE/etc/wireplumber" "$STAGE/etc/wireplumber/wireplumber.conf.d"
+printf 'wireplumber.profiles = {\n  main = {\n    monitor.bluez.seat-monitoring = disabled\n  }\n}\n' \
+    > "$STAGE/etc/wireplumber/wireplumber.conf.d/90-diplay-bluetooth.conf"
+chmod 644 "$STAGE/etc/wireplumber/wireplumber.conf.d/90-diplay-bluetooth.conf"
 cat > "$STAGE/DEBIAN/postinst" <<'POSTINST'
 #!/bin/sh
 set -e
