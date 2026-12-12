@@ -36,6 +36,7 @@ static struct {
     pthread_t th;
     snd_pcm_t *pcm;
     int running, xruns;
+    volatile long queued; /* frames waiting in the sound card after the last write */
     char device[64];   /* the desktop device (PipeWire's "default") */
     int on_console;    /* the device in use is the console one */
     audio *in[MAX_INPUTS];
@@ -120,6 +121,8 @@ static void *mixer_main(void *arg) {
             if (r < 0 && snd_pcm_recover(mix.pcm, (int)r, 1) < 0) { fprintf(stderr, "audio: %s\n", snd_strerror((int)r)); break; }
             if (r > 0) done += (snd_pcm_uframes_t)r;
         }
+        snd_pcm_sframes_t d;
+        if (mix.pcm && snd_pcm_delay(mix.pcm, &d) == 0) mix.queued = d;
     }
     return NULL;
 }
@@ -228,9 +231,9 @@ void audio_packet(audio *a, uint16_t seq, const int16_t *pcm, int frames) {
     }
     int64_t now = mono_ns();
     if (now - a->stats_at >= 5000000000LL) {
-        fprintf(stderr, "audio stats %dHz packets=%d lost=%d filled=%dms underruns=%d trimmed=%dms overflow=%d level=%zums xruns=%d\n",
+        fprintf(stderr, "audio stats %dHz packets=%d lost=%d filled=%dms underruns=%d trimmed=%dms overflow=%d level=%zums card=%ldms on=%s xruns=%d\n",
                 a->in_rate, a->packets, a->lost, a->filled * 1000 / RATE, a->underruns, a->trimmed * 1000 / RATE, a->overflow,
-                a->count * 1000 / RATE, mix.xruns);
+                a->count * 1000 / RATE, mix.queued * 1000 / RATE, mix.on_console ? "console" : "desktop", mix.xruns);
         a->packets = a->lost = a->filled = a->underruns = a->overflow = a->trimmed = 0;
         a->stats_at = now;
     }
