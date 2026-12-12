@@ -57,8 +57,9 @@ CONTROL
 
 # NetworkManager must leave DiPlay's access point interface alone: it grabbed it the moment it appeared and
 # the card then refused to bring it up ("Device or resource busy").
-install -d "$STAGE/etc/NetworkManager/conf.d"
+install -d -m 755 "$STAGE/etc" "$STAGE/etc/NetworkManager" "$STAGE/etc/NetworkManager/conf.d"
 printf '[keyfile]\nunmanaged-devices=interface-name:diplayap\n' > "$STAGE/etc/NetworkManager/conf.d/90-diplay.conf"
+chmod 644 "$STAGE/etc/NetworkManager/conf.d/90-diplay.conf"
 cat > "$STAGE/DEBIAN/postinst" <<'POSTINST'
 #!/bin/sh
 set -e
