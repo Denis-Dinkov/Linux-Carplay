@@ -25,7 +25,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 APP_ID = "io.github.DenisDinkov.DiPlay"
-VERSION = "@VERSION@"
+VERSION = "v@VERSION@"  # build-deb.sh puts the release in: v1
 HELPER = os.environ.get("DIPLAY_HELPER", "/usr/lib/diplay/diplay-helper")
 PKEXEC = os.environ.get("DIPLAY_PKEXEC", "pkexec")  # tests set "" to run a fake helper directly
 ICON_DIR = os.environ.get("DIPLAY_ICONS", "/usr/share/diplay/icons")

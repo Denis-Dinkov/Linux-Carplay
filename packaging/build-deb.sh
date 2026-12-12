@@ -5,7 +5,17 @@
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
-VERSION=${VERSION:-0.2.$(date +%Y%m%d%H%M)}
+# Version: a release tag on this commit with nothing changed (v1 -> 1), else the last release plus the build
+# time (1+202612131200), which apt sorts after the release, so a newer test build always upgrades.
+if [ -z "${VERSION:-}" ]; then
+    TAG=$(git describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)
+    if [ -n "$TAG" ] && git diff --quiet HEAD; then
+        VERSION=${TAG#v}
+    else
+        LAST=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || echo v0)
+        VERSION=${LAST#v}+$(date +%Y%m%d%H%M)
+    fi
+fi
 ARCH=$(dpkg --print-architecture)
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
