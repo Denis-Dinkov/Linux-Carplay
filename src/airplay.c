@@ -5,6 +5,21 @@
 #include "bplist.h"
 #include "crypto.h"
 #include "video.h"
+#ifdef HAVE_BT
+#include "bt.h"
+#include <unistd.h>
+
+/* disableBluetooth: the session runs over Wi-Fi now, so end the Bluetooth bootstrap link, as DiPlay's
+   wireless handoff does; on 2.4 GHz the iPhone otherwise shares its radio between both. A moment later, so
+   iAP2 is up in the AirPlay tunnel first. Reconnecting is allowed again when the session ends. */
+static volatile int bt_handed_off;
+static void *bt_handoff(void *arg) {
+    (void)arg;
+    sleep(3);
+    if (bt_handed_off) { bt_set_enabled(0); LOG("bt: wireless CarPlay is up; Bluetooth link to the iPhone closed"); }
+    return NULL;
+}
+#endif
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -1175,6 +1190,13 @@ static void handle(session *s, const rtsp_req *r, bytes *out) {
         LOG("airplay: command %s", type);
         /* The car button in CarPlay's dock: back to the head unit's own screen (DiPlay's onHostUiRequested). */
         if (!strcmp(type, "requestUI")) video_hide();
+#ifdef HAVE_BT
+        if (!strcasecmp(type, "disableBluetooth") && s->cfg->wireless && !bt_handed_off) {
+            bt_handed_off = 1;
+            pthread_t th;
+            if (!pthread_create(&th, NULL, bt_handoff, NULL)) pthread_detach(th);
+        }
+#endif
         pv_free(body);
         rtsp_reply(out, r, 200, NULL, NULL, 0);
     } else if (!strcmp(m, "POST") && ENDS("/feedback")) {
@@ -1259,6 +1281,9 @@ static void *session_main(void *arg) {
     LOG("airplay: control connection from %s", host);
     session_run(s);
     LOG("airplay: session from %s ended", host);
+#ifdef HAVE_BT
+    if (bt_handed_off) { bt_handed_off = 0; bt_set_enabled(1); } /* the next connection bootstraps over Bluetooth */
+#endif
     session_close(s);
     ui_status_ready();
     return NULL;

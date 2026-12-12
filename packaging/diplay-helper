@@ -393,6 +393,8 @@ def hotspot_up():
     hotspot_down()
     mhz = 2407 + 5 * channel if band == "bg" else 5000 + 5 * channel
     iface, err = AP_IF, None
+    if "unmanaged" in run("nmcli", "-g", "GENERAL.STATE", "device", "show", sta).stdout:
+        run("ip", "link", "set", sta, "down")  # the card is DiPlay's: an idle station made it refuse the AP (busy)
     if run("iw", "phy", phy, "interface", "add", AP_IF, "type", "__ap").returncode == 0:
         run("nmcli", "device", "set", AP_IF, "managed", "no")
         run("ip", "link", "set", AP_IF, "address", local_mac(sta))
