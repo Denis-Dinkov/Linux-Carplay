@@ -124,8 +124,9 @@ static struct SwsContext *scaler(const AVFrame *f, video *v) {
     av_opt_set_int(c, "dstw", v->var.xres, 0);
     av_opt_set_int(c, "dsth", v->var.yres, 0);
     av_opt_set_int(c, "dst_format", v->fbfmt, 0);
-    /* bicubic: an 800x480 picture stretched to 1080p stays sharp; +0.6 ms a frame on 4 cores, +0.8 ms on one */
-    av_opt_set_int(c, "sws_flags", SWS_BICUBIC, 0);
+    /* bicubic keeps an 800x480 picture sharp when stretched (+0.6 ms a frame on 4 cores); a 2-core Celeron N3050
+       needs 14.5 ms bicubic vs 8 ms fast bilinear for 800x480 -> 2560x1440, so it gets the fast one */
+    av_opt_set_int(c, "sws_flags", cpu_threads(4) >= 4 ? SWS_BICUBIC : SWS_FAST_BILINEAR, 0);
     av_opt_set_int(c, "threads", cpu_threads(4), 0);
     if (sws_init_context(c, NULL, NULL) < 0) { sws_freeContext(c); return NULL; }
     return c;
