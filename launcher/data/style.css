@@ -1,0 +1,183 @@
+/* Car Launcher. Sizes in "u": one u is a pixel of an 800x480 screen (car-launcher.c scales them to the real
+ * screen), colours as $names (dark or light palette, in car-launcher.c). Apple's dark system colours. */
+
+window.cl, window.cl-pill {
+  background: $bg;
+  color: $label;
+  font-family: "Roboto", "Inter", sans-serif;
+  font-size: 16u;
+}
+window.cl-pill { background: transparent; }
+
+/* ---------------------------------------------------------------- status bar */
+.statusbar { min-height: 44u; padding: 6u 22u 0 22u; }
+.clock { font-size: 26u; font-weight: 700; letter-spacing: -0.5u; }
+.date { font-size: 15u; color: $label2; margin-left: 10u; margin-top: 6u; }
+.chip { color: $label2; font-size: 14u; margin-left: 14u; }
+.chip image { margin-right: 5u; }
+.light .chip image, .light .rowicon-plain, .light .backbtn image { filter: invert(1); }
+
+/* ---------------------------------------------------------------- home */
+.home { padding: 12u 20u 20u 20u; }
+
+button.tile, button.carplay, button.row, button.rail, button.pill, button.round, button.seg, button.action,
+button.backbtn {
+  background: none; border: none; box-shadow: none; outline: none; padding: 0;
+  color: $label; /* not the theme's dimmed button text */
+  transition: transform 220ms cubic-bezier(0.2, 0.9, 0.3, 1.2), background-color 160ms ease-out,
+              opacity 160ms ease-out;
+}
+/* hover: only with a mouse (window.touch is set while a finger is used) */
+window:not(.touch) button.tile:hover .tilebox { background: $cardHover; }
+window:not(.touch) button.carplay:hover .cpbox { background: linear-gradient(165deg, $cpTopHover, $cardHover); }
+window:not(.touch) button.row:hover, window:not(.touch) button.rail:hover:not(.selected),
+window:not(.touch) button.backbtn:hover { background: $cardHover; }
+window:not(.touch) button.round:hover, window:not(.touch) button.action:hover:not(.primary) { background: $sep; }
+window:not(.touch) button.seg:hover:not(.selected) { background: $cardHover; }
+window:not(.touch) button.pill:hover { background: rgba(64, 64, 70, 0.95); }
+
+button.tile:active, button.carplay:active, button.round:active, button.action:active, button.pill:active {
+  transform: scale(0.94);
+  transition: transform 90ms ease-out;
+}
+
+.tilebox {
+  background: $card;
+  border-radius: 22u;
+  padding: 14u 10u 12u 10u;
+}
+button.tile:active .tilebox { background: $card2; }
+.tiletitle { font-size: 16u; font-weight: 500; margin-top: 10u; }
+.tilesub { font-size: 13u; color: $label2; margin-top: 2u; }
+
+.squircle { border-radius: 17u; min-width: 72u; min-height: 72u; }
+.squircle.small { border-radius: 9u; min-width: 36u; min-height: 36u; }
+.squircle.big { border-radius: 26u; min-width: 112u; min-height: 112u; }
+.green  { background: linear-gradient(160deg, #5ee67d, #20b04a); }
+.blue   { background: linear-gradient(160deg, #4ba8ff, #0060df); }
+.gray   { background: linear-gradient(160deg, #8e8e93, #4c4c50); }
+.orange { background: linear-gradient(160deg, #ffbd4a, #f08400); }
+.indigo { background: linear-gradient(160deg, #8a88ff, #4240d4); }
+.red    { background: linear-gradient(160deg, #ff7068, #e0261c); }
+.teal   { background: linear-gradient(160deg, #7fdcff, #1a9fd8); }
+.dark   { background: linear-gradient(160deg, #3a3a3c, #18181a); }
+
+.cpbox {
+  border-radius: 26u;
+  padding: 22u;
+  background: linear-gradient(165deg, $cpTop, $cpBottom);
+}
+button.carplay:active .cpbox { background: linear-gradient(165deg, $card2, $card); }
+.cptitle { font-size: 30u; font-weight: 700; margin-top: 16u; letter-spacing: -0.5u; }
+.cpstatus { font-size: 15u; color: $label2; margin-top: 4u; }
+.cpaction {
+  margin-top: 18u; min-height: 52u; border-radius: 26u; padding: 0 28u;
+  background: $green; color: #fff; font-size: 18u; font-weight: 700;
+}
+.cpaction.live { background: $blue; }
+.cpaction.busy { background: $card2; color: $label; }
+button.action.stop {
+  margin-top: 10u; min-height: 44u; border-radius: 22u; padding: 0 22u;
+  background: $card2; color: $red; font-size: 15u; font-weight: 500;
+}
+
+/* entrance: the tiles rise in one after another */
+@keyframes rise {
+  from { opacity: 0; transform: translateY(18u) scale(0.97); }
+  to   { opacity: 1; transform: none; }
+}
+.rise { animation: rise 520ms cubic-bezier(0.2, 0.9, 0.25, 1) both; }
+.d1 { animation-delay: 40ms; } .d2 { animation-delay: 80ms; } .d3 { animation-delay: 120ms; }
+.d4 { animation-delay: 160ms; } .d5 { animation-delay: 200ms; } .d6 { animation-delay: 240ms; }
+.d7 { animation-delay: 280ms; }
+
+@keyframes breathe { from { opacity: 0.55; } to { opacity: 1; } }
+.breathing { animation: breathe 900ms ease-in-out infinite alternate; }
+
+/* ---------------------------------------------------------------- settings */
+.header { padding: 4u 20u 8u 12u; min-height: 52u; }
+button.backbtn { color: $blue; font-size: 18u; font-weight: 500; padding: 8u 14u 8u 6u; border-radius: 14u; }
+button.backbtn:active { background: $card; }
+.pagetitle { font-size: 26u; font-weight: 700; margin-left: 12u; letter-spacing: -0.4u; }
+
+.railbox { padding: 0 8u 16u 16u; min-width: 214u; }
+button.rail { border-radius: 14u; padding: 9u 12u; margin-bottom: 4u; }
+button.rail:active { background: $card; }
+button.rail.selected { background: $card2; }
+.raillabel { font-size: 17u; margin-left: 12u; }
+
+.content { padding: 0 20u 24u 8u; }
+.sectiontitle { font-size: 13u; color: $label2; margin: 14u 0 6u 16u; }
+.card { background: $card; border-radius: 16u; margin-top: 14u; }
+.sectiontitle + .card { margin-top: 0; }
+.footnote { font-size: 13u; color: $label2; margin: 6u 16u 0 16u; }
+
+button.row { border-radius: 0; }
+button.row:active { background: $card2; }
+.card > :first-child, .card > :first-child button.row { border-top-left-radius: 16u; border-top-right-radius: 16u; }
+.card > :last-child, .card > :last-child button.row { border-bottom-left-radius: 16u; border-bottom-right-radius: 16u; }
+.rowbox { min-height: 60u; padding: 0 16u; }
+.rowtitle { font-size: 17u; }
+.rowvalue { font-size: 17u; color: $label2; }
+.rowvalue.ok { color: $green; }
+.rowvalue.danger { color: $red; }
+.rowvalue.link, .rowtitle.link { color: $blue; }
+.rowtitle.danger { color: $red; }
+.sep { background: $sep; min-height: 1px; margin-left: 16u; }
+
+scale { padding: 0; margin: 0 10u; }
+scale trough { min-height: 8u; border-radius: 4u; background: $card2; border: none; outline: none; box-shadow: none; }
+scale highlight { background: $blue; border-radius: 4u; border: none; margin: 0; min-width: 0; min-height: 0; }
+scale slider {
+  min-width: 34u; min-height: 34u; margin: -13u; border-radius: 17u; background: #fff;
+  box-shadow: 0 2u 6u rgba(0, 0, 0, 0.35); border: none;
+}
+button.round {
+  min-width: 52u; min-height: 52u; border-radius: 26u; background: $card2;
+}
+button.round:active { background: $sep; }
+
+switch {
+  min-width: 52u; min-height: 32u; border-radius: 16u; background: $card2; border: none; padding: 2u;
+  transition: background-color 200ms ease-out;
+}
+switch:checked { background: $green; }
+switch slider { min-width: 28u; min-height: 28u; border-radius: 14u; background: #fff; border: none;
+  box-shadow: 0 2u 4u rgba(0, 0, 0, 0.3); }
+switch image { opacity: 0; }
+
+.segments { background: $card2; border-radius: 10u; padding: 2u; }
+button.seg { min-height: 34u; padding: 0 16u; border-radius: 8u; font-size: 15u; color: $label; }
+button.seg.selected { background: $segOn; font-weight: 500; box-shadow: 0 1u 3u rgba(0, 0, 0, 0.25); }
+
+/* ---------------------------------------------------------------- sheets, toasts, the Home pill */
+.scrim { background: rgba(0, 0, 0, 0.55); }
+.sheet {
+  background: $card; border-radius: 24u; padding: 24u;
+  box-shadow: 0 10u 40u rgba(0, 0, 0, 0.5);
+}
+.sheettitle { font-size: 22u; font-weight: 700; }
+.sheettext { font-size: 16u; color: $label2; margin-top: 8u; }
+.sheetbuttons { margin-top: 22u; }
+entry.sheetentry {
+  margin-top: 16u; min-height: 52u; border-radius: 14u; padding: 0 14u; background: $card2; color: $label;
+  font-size: 18u; border: none; outline: none; box-shadow: none;
+}
+entry.sheetentry image { color: $label2; -gtk-icon-size: 22u; }
+button.action.sheetbtn {
+  min-height: 52u; border-radius: 14u; background: $card2; color: $blue; font-size: 17u; font-weight: 500;
+}
+button.action.sheetbtn.primary { background: $blue; color: #fff; }
+button.action.sheetbtn.danger { color: $red; }
+
+.toast {
+  background: $toast; color: $label; border-radius: 22u; padding: 12u 22u; font-size: 15u;
+  margin-bottom: 22u; box-shadow: 0 6u 24u rgba(0, 0, 0, 0.4);
+  transition: opacity 260ms ease-out;
+}
+.toast.hidden { opacity: 0; }
+
+button.pill {
+  min-width: 60u; min-height: 60u; border-radius: 30u;
+  background: rgba(40, 40, 44, 0.92); box-shadow: 0 4u 14u rgba(0, 0, 0, 0.45);
+}

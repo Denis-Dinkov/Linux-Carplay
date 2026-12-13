@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=XSession
+Name=Car Launcher
+Comment=CarPlay, Chrome and the car's settings on one home screen
+Exec=/usr/lib/car-launcher/car-launcher-session
+TryExec=/usr/lib/car-launcher/car-launcher-session
+DesktopNames=CarLauncher
