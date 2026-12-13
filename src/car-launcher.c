@@ -6,13 +6,15 @@
  *   car-launcher                  the launcher (one per session; started by car-launcher-session)
  *   car-launcher --home           bring it to the front (the Super key in openbox, the Home pill)
  *   car-launcher --shot 800x480:home.png[:page]   a picture of a page and exit (page: home sound display
- *                                 bluetooth wifi carplay system sheet)
+ *                                 bluetooth wifi carplay system sheet toast pair password)
  *   car-launcher --window 1024x600   in a window instead of full screen (trying it on a desktop)
  */
+#include <glib-unix.h>
 #include <gtk/gtk.h>
 #ifdef GDK_WINDOWING_X11
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
+#include <X11/extensions/shape.h>
 #include <gdk/x11/gdkx.h>
 #endif
 #include <math.h>
@@ -22,6 +24,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "bluez.h"
 #include "carplay.h"
 #include "system.h"
 
@@ -46,7 +49,7 @@ static struct {
     char data[512], *css_template;
     double u;
     int w, h, theme, brightness, category, page_serial, last_minute;
-    gboolean refresh_after_carplay, light, shot;
+    gboolean refresh_after_carplay, light, shot, wifi_scanned; /* wifi: a fresh scan was asked for on this visit */
     guint toast_timer, sheet_timer, volume_timer, brightness_timer;
     int sheet_left;
     char sheet_mode[24];
@@ -290,6 +293,33 @@ static Display *xdpy(void) {
     G_GNUC_END_IGNORE_DEPRECATIONS
 }
 
+/* A window to the front through the window manager, as a pager asks: openbox always obeys. */
+static void x11_activate(Display *dpy, Window w) {
+    XEvent e = {0};
+    e.xclient.type = ClientMessage;
+    e.xclient.window = w;
+    e.xclient.message_type = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+    e.xclient.format = 32;
+    e.xclient.data.l[0] = 2;
+    e.xclient.data.l[1] = CurrentTime;
+    XSendEvent(dpy, DefaultRootWindow(dpy), False, SubstructureRedirectMask | SubstructureNotifyMask, &e);
+    XFlush(dpy);
+}
+
+static Window xid_of(GtkWidget *win) {
+    GdkSurface *s = gtk_native_get_surface(GTK_NATIVE(win));
+    if (!s || !GDK_IS_X11_SURFACE(s)) return 0;
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    return gdk_x11_surface_get_xid(s);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+}
+
+static void x11_raise_self(void) {
+    Display *dpy = xdpy();
+    Window w = dpy ? xid_of(L.win) : 0;
+    if (w) x11_activate(dpy, w);
+}
+
 /* The window of process pid to the front (_NET_ACTIVE_WINDOW): an app started earlier is shown again. */
 static gboolean x11_activate_pid(GPid pid) {
     Display *dpy = xdpy();
@@ -312,28 +342,27 @@ static gboolean x11_activate_pid(GPid pid) {
     }
     XFree(wins);
     if (!found) return FALSE;
-    XEvent e = {0};
-    e.xclient.type = ClientMessage;
-    e.xclient.window = found;
-    e.xclient.message_type = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
-    e.xclient.format = 32;
-    e.xclient.data.l[0] = 2; /* a pager: the window manager obeys */
-    e.xclient.data.l[1] = CurrentTime;
-    XSendEvent(dpy, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &e);
-    XFlush(dpy);
+    x11_activate(dpy, found);
     return TRUE;
 }
 
 /* The pill in the bottom-left corner, above every window. */
 static void x11_place_pill(void) {
     Display *dpy = xdpy();
-    GdkSurface *s = gtk_native_get_surface(GTK_NATIVE(L.pill));
-    if (!dpy || !s || !GDK_IS_X11_SURFACE(s)) return;
-    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-    Window w = gdk_x11_surface_get_xid(s);
-    G_GNUC_END_IGNORE_DEPRECATIONS
-    int size = px(76);
+    Window w = dpy ? xid_of(L.pill) : 0;
+    if (!w) return;
+    int size = px(76), d = px(60) + 2, off = (size - d) / 2;
     XMoveWindow(dpy, w, 0, L.h - size);
+    /* round: without a compositor the window's transparent corners would be a black square */
+    Pixmap mask = XCreatePixmap(dpy, w, size, size, 1);
+    GC gc = XCreateGC(dpy, mask, 0, NULL);
+    XSetForeground(dpy, gc, 0);
+    XFillRectangle(dpy, mask, gc, 0, 0, size, size);
+    XSetForeground(dpy, gc, 1);
+    XFillArc(dpy, mask, gc, off, off, d, d, 0, 360 * 64);
+    XShapeCombineMask(dpy, w, ShapeBounding, 0, 0, mask, ShapeSet);
+    XFreeGC(dpy, gc);
+    XFreePixmap(dpy, mask);
     XEvent e = {0};
     e.xclient.type = ClientMessage;
     e.xclient.window = w;
@@ -348,6 +377,7 @@ static void x11_place_pill(void) {
 }
 #else
 static gboolean x11_activate_pid(GPid pid) { (void)pid; return FALSE; }
+static void x11_raise_self(void) {}
 static void x11_place_pill(void) {}
 #endif
 
@@ -474,7 +504,7 @@ static void cp_read(GObject *src, GAsyncResult *res, gpointer d) {
         break;
     case CP_BACK:
         /* the console gave the screen back: X sets its mode again, and on i915 that can leave the pipe black */
-        if (L.refresh_after_carplay) g_timeout_add(400, refresh_display, NULL);
+        if (L.refresh_after_carplay) g_timeout_add(100, refresh_display, NULL);
         gtk_window_present(GTK_WINDOW(L.win));
         break;
     case CP_ENDED: L.cps = CPS_WAITING; snprintf(L.cp_text, sizeof L.cp_text, "%s", text); break;
@@ -516,6 +546,7 @@ static void cp_exited(GObject *src, GAsyncResult *res, gpointer d) {
 
 static void cp_start(const char *mode) {
     if (L.cp) return;
+    bz_stop(); /* DiPlay's own Bluetooth agent pairs the iPhone */
     app_stop(&L.chrome);
     char *path = config_path("diplay", "settings.json");
     cp_settings_load(&L.set, path);
@@ -739,6 +770,8 @@ static void go_settings(gpointer cat) {
 
 static void go_home(void) {
     sheet_close();
+    bz_stop(); /* Bluetooth scanning and pairing only while its page is open */
+    L.wifi_scanned = FALSE;
     gtk_stack_set_visible_child_name(GTK_STACK(L.stack), "home");
 }
 
@@ -1076,52 +1109,137 @@ static void page_display(GtkWidget *c) {
 }
 
 /* ------------------------------------------------------------------------------------------- Bluetooth */
+static GtkWidget *bt_mine, *bt_near; /* the lists on the open page; NULL once it is gone */
+static char bt_key[2048], bt_sel[80];
+
+/* *slot follows w and turns NULL when w is destroyed */
+static void weak_set(GtkWidget **slot, GtkWidget *w) {
+    if (*slot) g_object_remove_weak_pointer(G_OBJECT(*slot), (gpointer *)slot);
+    *slot = w;
+    if (w) g_object_add_weak_pointer(G_OBJECT(w), (gpointer *)slot);
+}
+
+static void box_clear(GtkWidget *box) {
+    for (GtkWidget *c; (c = gtk_widget_get_first_child(box));) gtk_box_remove(GTK_BOX(box), c);
+}
+
 static void bt_toggled(GtkSwitch *s) {
     if (building) return;
+    if (!gtk_switch_get_active(s)) bz_stop();
     sys_bt_power(gtk_switch_get_active(s));
     L.bt_on = gtk_switch_get_active(s);
     reshow_later(1500);
 }
 
-static void bt_device_clicked(GtkWidget *b) {
-    const char *mac = g_object_get_data(G_OBJECT(b), "mac");
-    gboolean connected = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "connected"));
-    sys_bt_connect(mac, !connected);
-    toast(connected ? "Прекъсване…" : "Свързване…");
-    reshow_later(4000);
+static void bt_yes(void) { bz_answer(TRUE); }
+static void bt_no(void) { bz_answer(FALSE); }
+
+static void bt_confirm(const char *name, guint32 passkey) {
+    static const sheet_button b[] = {{"Отказ", NULL, bt_no}, {"Сдвои", "primary", bt_yes}};
+    char title[96], text[200];
+    snprintf(title, sizeof title, "Сдвояване с %s", name);
+    if (passkey) snprintf(text, sizeof text, "Проверете дали на %s се вижда кодът %06u.", name, passkey);
+    else snprintf(text, sizeof text, "%s иска да се свърже с колата.", name);
+    sheet_open(title, text, b, 2);
+    snprintf(L.sheet_mode, sizeof L.sheet_mode, "bt");
 }
 
-static void bt_pair(void) {
-    static const char *const names[] = {"blueman-manager", NULL};
-    if (sys_which(names)) {
-        const char *argv[] = {"blueman-manager", NULL};
-        app_launch(argv, &L.other, NULL);
-    } else open_terminal_cmd("bluetoothctl");
+static void bt_cancel(void) {
+    if (!strcmp(L.sheet_mode, "bt")) sheet_close();
+}
+
+static void bt_fill(void);
+
+static void bt_done(const char *name, const char *error) {
+    char t[160];
+    if (error) snprintf(t, sizeof t, "Сдвояването с %s не стана", name);
+    else snprintf(t, sizeof t, "%s е сдвоено", name);
+    bt_cancel();
+    toast(t);
+    bt_fill();
+}
+
+static void bt_connect_sel(void) { bz_connect(bt_sel, TRUE); toast("Свързване…"); }
+static void bt_disconnect_sel(void) { bz_connect(bt_sel, FALSE); toast("Прекъсване…"); }
+static void bt_forget_sel(void) { bz_forget(bt_sel); }
+
+static void bt_mine_clicked(GtkWidget *b) {
+    snprintf(bt_sel, sizeof bt_sel, "%s", (const char *)g_object_get_data(G_OBJECT(b), "path"));
+    gboolean connected = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "connected"));
+    static const sheet_button on[] = {{"Забрави", "danger", bt_forget_sel}, {"Отказ", NULL, NULL},
+                                      {"Свържи", "primary", bt_connect_sel}};
+    static const sheet_button off[] = {{"Забрави", "danger", bt_forget_sel}, {"Отказ", NULL, NULL},
+                                       {"Прекъсни", "primary", bt_disconnect_sel}};
+    sheet_open(g_object_get_data(G_OBJECT(b), "name"),
+               connected ? "Свързано е. „Забрави“ го изтрива: после трябва да се сдвои отново."
+                         : "Не е свързано. „Забрави“ го изтрива: после трябва да се сдвои отново.",
+               connected ? off : on, 3);
+}
+
+static void bt_near_clicked(GtkWidget *b) {
+    char t[120];
+    snprintf(t, sizeof t, "Сдвояване с %s…", (const char *)g_object_get_data(G_OBJECT(b), "name"));
+    toast(t);
+    bz_pair(g_object_get_data(G_OBJECT(b), "path"));
+}
+
+static void bt_row(GtkWidget *card, const bz_device *d, gboolean mine) {
+    GtkWidget *right = mine ? value_label(d->connected ? "Свързано" : "Не е свързано", d->connected ? "ok" : NULL)
+                            : NULL;
+    GtkWidget *b = button_row(card, d->name, NULL, right, NULL, NULL);
+    g_object_set_data_full(G_OBJECT(b), "path", g_strdup(d->path), g_free);
+    g_object_set_data_full(G_OBJECT(b), "name", g_strdup(d->name), g_free);
+    g_object_set_data(G_OBJECT(b), "connected", GINT_TO_POINTER(d->connected));
+    g_signal_connect(b, "clicked", G_CALLBACK(mine ? bt_mine_clicked : bt_near_clicked), NULL);
+}
+
+/* the two lists again, only when what they show changed (a scan reports signal strength all the time) */
+static void bt_fill(void) {
+    if (!bt_mine || !bt_near) return;
+    bz_device mine[16], near[24];
+    int n = bz_devices(mine, 16, TRUE), m = bz_devices(near, 24, FALSE);
+    GString *key = g_string_new(NULL);
+    for (int i = 0; i < n; i++) g_string_append_printf(key, "%s|%s|%d;", mine[i].path, mine[i].name, mine[i].connected);
+    g_string_append_c(key, '#');
+    for (int i = 0; i < m; i++) g_string_append_printf(key, "%s|%s;", near[i].path, near[i].name);
+    gboolean same = !strcmp(key->str, bt_key);
+    snprintf(bt_key, sizeof bt_key, "%s", key->str);
+    g_string_free(key, TRUE);
+    if (same) return;
+    box_clear(bt_mine);
+    for (int i = 0; i < n; i++) bt_row(bt_mine, &mine[i], TRUE);
+    if (!n) info_row(bt_mine, "Няма сдвоени устройства", NULL, NULL);
+    box_clear(bt_near);
+    for (int i = 0; i < m; i++) bt_row(bt_near, &near[i], FALSE);
+    if (!m) {
+        GtkWidget *r = row_box("Търсене…", NULL, NULL);
+        gtk_widget_add_css_class(r, "breathing");
+        card_add(bt_near, r);
+    }
 }
 
 static void page_bt(GtkWidget *c) {
     gboolean on = sys_bt_powered();
     GtkWidget *card = section(c, NULL);
     card_add(card, row_box("Bluetooth", NULL, switch_new(on, G_CALLBACK(bt_toggled))));
-    if (!on) {
-        footnote(c, "Безжичният CarPlay намира iPhone по Bluetooth.");
+    weak_set(&bt_mine, NULL);
+    weak_set(&bt_near, NULL);
+    static const bz_ui ui = {bt_fill, bt_confirm, bt_cancel, bt_done};
+    if (!on || !bz_start(&ui)) {
+        footnote(c, on ? "Услугата Bluetooth не отговаря." : "Безжичният CarPlay намира iPhone по Bluetooth.");
         return;
     }
-    sys_bt_device dev[16];
-    int n = sys_bt_devices(dev, 16);
-    GtkWidget *list = section(c, "МОИТЕ УСТРОЙСТВА");
-    for (int i = 0; i < n; i++) {
-        GtkWidget *b = button_row(list, dev[i].name, NULL,
-                                  value_label(dev[i].connected ? "Свързано" : "Не е свързано", dev[i].connected ? "ok" : NULL),
-                                  NULL, NULL);
-        g_object_set_data_full(G_OBJECT(b), "mac", g_strdup(dev[i].mac), g_free);
-        g_object_set_data(G_OBJECT(b), "connected", GINT_TO_POINTER(dev[i].connected));
-        g_signal_connect(b, "clicked", G_CALLBACK(bt_device_clicked), NULL);
-    }
-    button_row(list, "Сдвояване на ново устройство", "link", NULL, G_CALLBACK(bt_pair), NULL);
+    weak_set(&bt_mine, section(c, "МОИТЕ УСТРОЙСТВА"));
+    weak_set(&bt_near, section(c, "ДРУГИ УСТРОЙСТВА"));
+    bt_key[0] = 0;
+    bt_fill();
+    footnote(c, "Докоснете устройство, за да го сдвоите. Докато сте тук, колата се вижда и от телефона.");
 }
 
 /* ------------------------------------------------------------------------------------------------ Wi-Fi */
+static char wifi_sel[64];
+static GtkWidget *wifi_entry;
+
 static void wifi_home(void) {
     if (L.cp) cp_stop(TRUE);
     else sys_wifi_release();
@@ -1135,19 +1253,126 @@ static void wifi_home_ask(void) {
     sheet_open("CarPlay ползва Wi-Fi", "Картата е една: домашната мрежа се връща, когато CarPlay спре.", b, 2);
 }
 
-static void wifi_pick(void) { open_terminal_cmd("nmtui-connect"); }
+static void wifi_password(gboolean wrong);
+
+typedef struct { char ssid[64]; gboolean known, with_password; } wifi_job;
+
+static gboolean reshow_wifi(gpointer d) { (void)d; return reshow(GINT_TO_POINTER(CAT_WIFI)); }
+
+static void wifi_joined(GObject *src, GAsyncResult *res, gpointer d) {
+    wifi_job *j = d;
+    char *err = NULL, t[160];
+    gboolean ok = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(src), res, NULL, &err, NULL) &&
+                  g_subprocess_get_successful(G_SUBPROCESS(src));
+    gboolean secrets = !ok && err && (strstr(err, "ecrets") || strstr(err, "assword"));
+    if (ok) snprintf(t, sizeof t, "Свързан с %s", j->ssid), toast(t);
+    else if (secrets) {
+        snprintf(wifi_sel, sizeof wifi_sel, "%s", j->ssid);
+        if (j->with_password) sys_wifi_forget(j->ssid); /* no half-made profile with a wrong password */
+        wifi_password(j->with_password || j->known);
+    } else snprintf(t, sizeof t, "Няма връзка с %s", j->ssid), toast(t);
+    g_free(err);
+    g_free(j);
+    g_timeout_add(600, reshow_wifi, NULL);
+}
+
+static void wifi_join(const char *ssid, const char *password, gboolean known) {
+    if (password && known) sys_wifi_forget(ssid); /* a new password replaces the saved one */
+    char **argv = sys_wifi_connect_argv(ssid, password), t[120];
+    GSubprocess *p = g_subprocess_newv((const char *const *)argv,
+                                       G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_PIPE, NULL);
+    g_strfreev(argv);
+    if (!p) { toast("nmcli липсва"); return; }
+    wifi_job *j = g_new0(wifi_job, 1);
+    snprintf(j->ssid, sizeof j->ssid, "%s", ssid);
+    j->known = known, j->with_password = password != NULL;
+    g_subprocess_communicate_utf8_async(p, NULL, NULL, wifi_joined, j);
+    g_object_unref(p);
+    snprintf(t, sizeof t, "Свързване с %s…", ssid);
+    toast(t);
+}
+
+static void wifi_password_ok(void) {
+    const char *pw = wifi_entry ? gtk_editable_get_text(GTK_EDITABLE(wifi_entry)) : "";
+    if (strlen(pw) < 8) { toast("Паролата е поне 8 знака"); wifi_password(FALSE); return; }
+    char *copy = g_strdup(pw);
+    wifi_join(wifi_sel, copy, TRUE);
+    g_free(copy);
+}
+
+static void wifi_entry_activate(void) {
+    sheet_close();
+    wifi_password_ok();
+}
+
+static void wifi_password(gboolean wrong) {
+    static const sheet_button b[] = {{"Отказ", NULL, NULL}, {"Свържи", "primary", wifi_password_ok}};
+    GtkWidget *text = sheet_open(wifi_sel, wrong ? "Грешна парола. Опитайте отново." : "Парола за мрежата", b, 2);
+    GtkWidget *e = gtk_password_entry_new();
+    gtk_password_entry_set_show_peek_icon(GTK_PASSWORD_ENTRY(e), TRUE);
+    gtk_widget_add_css_class(e, "sheetentry");
+    gtk_box_insert_child_after(GTK_BOX(gtk_widget_get_parent(text)), e, text);
+    g_signal_connect_swapped(e, "activate", G_CALLBACK(wifi_entry_activate), NULL);
+    weak_set(&wifi_entry, e);
+    gtk_widget_grab_focus(e);
+}
+
+static void wifi_clicked(GtkWidget *b) {
+    const char *ssid = g_object_get_data(G_OBJECT(b), "ssid");
+    gboolean secure = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "secure"));
+    gboolean known = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "known"));
+    if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "in_use"))) return;
+    snprintf(wifi_sel, sizeof wifi_sel, "%s", ssid);
+    if (!secure || known) wifi_join(ssid, NULL, known);
+    else wifi_password(FALSE);
+}
 
 static void page_wifi(GtkWidget *c) {
     char ssid[64];
     gboolean hotspot;
     sys_wifi(ssid, sizeof ssid, &hotspot);
-    GtkWidget *card = section(c, NULL);
-    info_row(card, "Мрежа", hotspot ? "точка за достъп на CarPlay" : ssid[0] ? ssid : "няма връзка",
-             ssid[0] && !hotspot ? "ok" : NULL);
-    button_row(card, "Избор на мрежа", "link", NULL, G_CALLBACK(wifi_pick), NULL);
-    button_row(card, "Домашен Wi-Fi", "link", NULL, G_CALLBACK(wifi_home_ask), NULL);
-    footnote(c, "Безжичният CarPlay превръща Wi-Fi картата в точка за достъп за iPhone. Chrome връща "
-                "домашната мрежа, когато го отворите.");
+    if (hotspot) {
+        GtkWidget *card = section(c, NULL);
+        info_row(card, "Мрежа", "точка за достъп на CarPlay", NULL);
+        button_row(card, "Домашен Wi-Fi", "link", NULL, G_CALLBACK(wifi_home_ask), NULL);
+        footnote(c, "Безжичният CarPlay превръща Wi-Fi картата в точка за достъп за iPhone. Мрежите се виждат, "
+                    "когато CarPlay спре.");
+        return;
+    }
+    if (!L.wifi_scanned) {
+        L.wifi_scanned = TRUE;
+        sys_wifi_rescan();
+        reshow_later(5000);
+    }
+    sys_wifi_net nets[24];
+    int n = sys_wifi_list(nets, 24);
+    GtkWidget *card = section(c, "МРЕЖИ");
+    for (int i = 0; i < n; i++) {
+        GtkWidget *right = hbox(10);
+        if (nets[i].in_use) gtk_box_append(GTK_BOX(right), value_label("Свързан", "ok"));
+        if (nets[i].secure) {
+            GtkWidget *lock = icon("cl-lock", 18);
+            gtk_widget_add_css_class(lock, "rowicon-plain");
+            gtk_widget_set_opacity(lock, 0.6);
+            gtk_box_append(GTK_BOX(right), lock);
+        }
+        GtkWidget *bars = icon("cl-wifi", 22);
+        gtk_widget_add_css_class(bars, "rowicon-plain");
+        gtk_widget_set_opacity(bars, nets[i].signal >= 67 ? 1 : nets[i].signal >= 34 ? 0.7 : 0.4);
+        gtk_box_append(GTK_BOX(right), bars);
+        GtkWidget *b = button_row(card, nets[i].ssid, NULL, right, NULL, NULL);
+        g_signal_connect(b, "clicked", G_CALLBACK(wifi_clicked), NULL);
+        g_object_set_data_full(G_OBJECT(b), "ssid", g_strdup(nets[i].ssid), g_free);
+        g_object_set_data(G_OBJECT(b), "secure", GINT_TO_POINTER(nets[i].secure));
+        g_object_set_data(G_OBJECT(b), "known", GINT_TO_POINTER(nets[i].known));
+        g_object_set_data(G_OBJECT(b), "in_use", GINT_TO_POINTER(nets[i].in_use));
+    }
+    if (!n) {
+        GtkWidget *r = row_box("Търсене…", NULL, NULL);
+        gtk_widget_add_css_class(r, "breathing");
+        card_add(card, r);
+    }
+    footnote(c, "Безжичният CarPlay ползва същата Wi-Fi карта: докато е пуснат, колата не е в тази мрежа.");
 }
 
 /* ----------------------------------------------------------------------------------------------- CarPlay */
@@ -1235,6 +1460,8 @@ static gboolean drop_page(gpointer w) {
 }
 
 static void show_category(int cat) {
+    if (cat != CAT_BT) bz_stop();
+    if (cat != CAT_WIFI) L.wifi_scanned = FALSE;
     L.category = cat;
     for (int i = 0; i < N_CAT; i++) {
         if (i == cat) gtk_widget_add_css_class(L.rail[i], "selected");
@@ -1430,13 +1657,14 @@ static void pill_mapped(void) { g_timeout_add_once(30, (GSourceOnceFunc)x11_plac
 
 static void pill_update(void) {
     if (!L.pill) return;
-    gboolean apps = L.chrome || L.term || L.other;
-    gboolean show = apps && !gtk_window_is_active(GTK_WINDOW(L.win));
+    /* whenever another window is in front, whoever started it (blueman, a dialog, a forked app) */
+    gboolean show = !gtk_window_is_active(GTK_WINDOW(L.win));
     if (show != gtk_widget_get_visible(L.pill)) gtk_widget_set_visible(L.pill, show);
 }
 
 static void present(void) {
     gtk_window_present(GTK_WINDOW(L.win));
+    x11_raise_self(); /* focus stealing prevention could keep it behind an app */
     if (strcmp(gtk_stack_get_visible_child_name(GTK_STACK(L.stack)), "home") && !L.sheet) go_home();
 }
 
@@ -1485,6 +1713,9 @@ static gboolean shot_page_open(gpointer d) {
     for (int i = 0; i < N_CAT; i++)
         if (!strcmp(shot_page, names[i])) go_settings(GINT_TO_POINTER(i));
     if (!strcmp(shot_page, "sheet")) ask_poweroff();
+    if (!strcmp(shot_page, "pair")) go_settings(GINT_TO_POINTER(CAT_BT)), bt_confirm("iPhone на Денис", 123456);
+    if (!strcmp(shot_page, "password"))
+        go_settings(GINT_TO_POINTER(CAT_WIFI)), snprintf(wifi_sel, sizeof wifi_sel, "Todor Todorov"), wifi_password(TRUE);
     if (!strcmp(shot_page, "toast")) toast("CarPlay е спрян: Wi-Fi се връща към домашната мрежа");
     g_timeout_add(1300, shot_take, NULL);
     return G_SOURCE_REMOVE;
@@ -1572,8 +1803,8 @@ static void start_ui(const char *window, const char *shot) {
         snprintf(shot_page, sizeof shot_page, "%s", part[0] && part[1] && part[2] ? part[2] : "home");
         g_strfreev(part);
         g_timeout_add(400, shot_page_open, NULL);
-    } else {
-        g_timeout_add(1500, after_start, NULL);
+    } else if (!window) {
+        g_timeout_add(1500, after_start, NULL); /* not when only trying it: no CarPlay, the brightness alone */
     }
 }
 
@@ -1590,15 +1821,22 @@ static int on_command_line(GApplication *app, GApplicationCommandLine *cl) {
     return 0;
 }
 
+static gboolean on_sigterm(gpointer d) {
+    (void)d;
+    g_application_quit(G_APPLICATION(L.app));
+    return G_SOURCE_REMOVE;
+}
+
 static void on_shutdown(void) {
+    bz_stop();
     cp_stop(FALSE);
     app_stop(&L.chrome);
 }
 
 int main(int argc, char **argv) {
-    gboolean shot = FALSE;
-    for (int i = 1; i < argc; i++) shot |= !strcmp(argv[i], "--shot");
-    L.app = gtk_application_new(APP_ID, G_APPLICATION_HANDLES_COMMAND_LINE | (shot ? G_APPLICATION_NON_UNIQUE : 0));
+    gboolean alone = FALSE; /* a picture, or a try in a window: next to the session's launcher, not into it */
+    for (int i = 1; i < argc; i++) alone |= !strcmp(argv[i], "--shot") || !strcmp(argv[i], "--window");
+    L.app = gtk_application_new(APP_ID, G_APPLICATION_HANDLES_COMMAND_LINE | (alone ? G_APPLICATION_NON_UNIQUE : 0));
     static const GOptionEntry opts[] = {
         {"home", 0, 0, G_OPTION_ARG_NONE, NULL, "Bring the launcher to the front", NULL},
         {"shot", 0, 0, G_OPTION_ARG_STRING, NULL, "Save a picture and exit", "WxH:file.png[:page]"},
@@ -1608,6 +1846,8 @@ int main(int argc, char **argv) {
     g_application_add_main_option_entries(G_APPLICATION(L.app), opts);
     g_signal_connect(L.app, "command-line", G_CALLBACK(on_command_line), NULL);
     g_signal_connect_swapped(L.app, "shutdown", G_CALLBACK(on_shutdown), NULL);
+    /* the session ending: stop CarPlay and Bluetooth scanning as on a normal quit */
+    g_unix_signal_add(SIGTERM, on_sigterm, NULL);
     int r = g_application_run(G_APPLICATION(L.app), argc, argv);
     g_object_unref(L.app);
     return r;

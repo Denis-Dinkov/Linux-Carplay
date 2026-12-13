@@ -116,7 +116,9 @@ void sys_display_set_mode(const sys_display *d, const char *mode) {
 void sys_display_refresh(const sys_display *d) {
     if (!d->output[0]) return;
     /* in the background: the monitor takes a second or two to sync again */
-    char *cmd = g_strdup_printf("xrandr --output '%s' --off; xrandr --output '%s' --mode '%s'%s%s; xset dpms force on",
+    /* --current: no probing every connector's EDID first, which takes a second on HDMI */
+    char *cmd = g_strdup_printf("xrandr --current --output '%s' --off; xrandr --current --output '%s' --mode '%s'%s%s; "
+                                "xset dpms force on",
                                 d->output, d->output, d->mode, d->rate[0] ? " --rate " : "", d->rate);
     start((const char *[]){"sh", "-c", cmd, NULL});
     g_free(cmd);
@@ -175,36 +177,6 @@ gboolean sys_bt_powered(void) {
 
 void sys_bt_power(gboolean on) { start((const char *[]){"bluetoothctl", "power", on ? "on" : "off", NULL}); }
 
-static int bt_list(const char *which, sys_bt_device *out, int max) {
-    char *o = out_of((const char *[]){"bluetoothctl", "devices", which, NULL});
-    int n = 0;
-    if (!o) return 0;
-    for (char *sv = NULL, *line = strtok_r(o, "\n", &sv); line && n < max; line = strtok_r(NULL, "\n", &sv)) {
-        char mac[18];
-        int at = 0;
-        if (sscanf(line, "Device %17s %n", mac, &at) != 1 || !at) continue;
-        memset(&out[n], 0, sizeof out[n]);
-        snprintf(out[n].mac, sizeof out[n].mac, "%s", mac);
-        snprintf(out[n].name, sizeof out[n].name, "%s", line + at);
-        n++;
-    }
-    g_free(o);
-    return n;
-}
-
-int sys_bt_devices(sys_bt_device *out, int max) {
-    int n = bt_list("Paired", out, max);
-    sys_bt_device conn[16];
-    int c = bt_list("Connected", conn, 16);
-    for (int i = 0; i < n; i++)
-        for (int j = 0; j < c; j++) out[i].connected |= !strcmp(out[i].mac, conn[j].mac);
-    return n;
-}
-
-void sys_bt_connect(const char *mac, gboolean on) {
-    start((const char *[]){"bluetoothctl", on ? "connect" : "disconnect", mac, NULL});
-}
-
 /* ------------------------------------------------------------------------------------------- Wi-Fi */
 void sys_wifi(char *ssid, int n, gboolean *hotspot) {
     char *o = out_of((const char *[]){"nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", NULL});
@@ -225,6 +197,80 @@ void sys_wifi(char *ssid, int n, gboolean *hotspot) {
 
 void sys_wifi_release(void) {
     start((const char *[]){"pkexec", "/usr/lib/diplay/diplay-helper", "--mode", "release", NULL});
+}
+
+/* one field of nmcli -t: up to an unescaped ':' ("\\:" is a ':' in the name) */
+static const char *field(const char *p, char *out, int n) {
+    int i = 0;
+    for (; *p && *p != ':'; p++) {
+        if (*p == '\\' && p[1]) p++;
+        if (i < n - 1) out[i++] = *p;
+    }
+    out[i] = 0;
+    return *p == ':' ? p + 1 : p;
+}
+
+static int by_signal(const void *a, const void *b) {
+    const sys_wifi_net *x = a, *y = b;
+    if (x->in_use != y->in_use) return y->in_use - x->in_use;
+    return y->signal - x->signal;
+}
+
+int sys_wifi_parse(const char *text, sys_wifi_net *out, int max) {
+    int n = 0;
+    for (const char *line = text; line && *line;) {
+        const char *end = strchr(line, '\n');
+        char *l = g_strndup(line, end ? (gsize)(end - line) : strlen(line)), use[4], sig[8], sec[64];
+        sys_wifi_net w = {0};
+        const char *p = field(l, use, sizeof use);
+        p = field(p, w.ssid, sizeof w.ssid);
+        p = field(p, sig, sizeof sig);
+        field(p, sec, sizeof sec);
+        w.in_use = use[0] == '*', w.signal = atoi(sig);
+        w.secure = sec[0] && strcmp(sec, "--");
+        int i = 0;
+        while (i < n && strcmp(out[i].ssid, w.ssid)) i++; /* the same name on several access points */
+        if (w.ssid[0] && i < n) {
+            out[i].in_use |= w.in_use;
+            if (w.signal > out[i].signal) out[i].signal = w.signal;
+        } else if (w.ssid[0] && n < max) out[n++] = w;
+        g_free(l);
+        line = end ? end + 1 : NULL;
+    }
+    qsort(out, n, sizeof *out, by_signal);
+    return n;
+}
+
+int sys_wifi_list(sys_wifi_net *out, int max) {
+    char *o = out_of((const char *[]){"nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list",
+                                      "--rescan", "no", NULL});
+    int n = o ? sys_wifi_parse(o, out, max) : 0;
+    g_free(o);
+    /* saved networks (their profile is named after the network, as nmcli and the applets do) */
+    char *k = n ? out_of((const char *[]){"nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", NULL}) : NULL;
+    for (char *sv = NULL, *line = k ? strtok_r(k, "\n", &sv) : NULL; line; line = strtok_r(NULL, "\n", &sv)) {
+        char name[64], type[48];
+        field(field(line, name, sizeof name), type, sizeof type);
+        for (int i = 0; i < n; i++)
+            if (!strcmp(type, "802-11-wireless") && !strcmp(name, out[i].ssid)) out[i].known = TRUE;
+    }
+    g_free(k);
+    return n;
+}
+
+void sys_wifi_forget(const char *ssid) {
+    g_free(out_of((const char *[]){"nmcli", "connection", "delete", "id", ssid, NULL}));
+}
+
+void sys_wifi_rescan(void) { start((const char *[]){"nmcli", "device", "wifi", "rescan", NULL}); }
+
+char **sys_wifi_connect_argv(const char *ssid, const char *password) {
+    GStrvBuilder *b = g_strv_builder_new();
+    g_strv_builder_add_many(b, "nmcli", "--wait", "30", "device", "wifi", "connect", ssid, NULL);
+    if (password) g_strv_builder_add_many(b, "password", password, NULL);
+    char **argv = g_strv_builder_end(b);
+    g_strv_builder_unref(b);
+    return argv;
 }
 
 /* ------------------------------------------------------------------------------------------ system */

@@ -127,7 +127,7 @@ button.row:active { background: $card2; }
 
 scale { padding: 0; margin: 0 10u; }
 scale trough { min-height: 8u; border-radius: 4u; background: $card2; border: none; outline: none; box-shadow: none; }
-scale highlight { background: $blue; border-radius: 4u; border: none; }
+scale highlight { background: $blue; border-radius: 4u; border: none; margin: 0; min-width: 0; min-height: 0; }
 scale slider {
   min-width: 34u; min-height: 34u; margin: -13u; border-radius: 17u; background: #fff;
   box-shadow: 0 2u 6u rgba(0, 0, 0, 0.35); border: none;
@@ -159,6 +159,11 @@ button.seg.selected { background: $segOn; font-weight: 500; box-shadow: 0 1u 3u 
 .sheettitle { font-size: 22u; font-weight: 700; }
 .sheettext { font-size: 16u; color: $label2; margin-top: 8u; }
 .sheetbuttons { margin-top: 22u; }
+entry.sheetentry {
+  margin-top: 16u; min-height: 52u; border-radius: 14u; padding: 0 14u; background: $card2; color: $label;
+  font-size: 18u; border: none; outline: none; box-shadow: none;
+}
+entry.sheetentry image { color: $label2; -gtk-icon-size: 22u; }
 button.action.sheetbtn {
   min-height: 52u; border-radius: 14u; background: $card2; color: $blue; font-size: 17u; font-weight: 500;
 }

@@ -8,8 +8,9 @@ session (openbox, no desktop), with
 - **Chrome** (Google Chrome, else Chromium), started with flags that keep it small on 2 GB of RAM,
 - a **terminal** (qterminal),
 - the car's own settings: sound (volume, mute, output), screen (brightness, theme, resolution only when
-  you pick one, with a 15 s undo), Bluetooth (on/off, connect paired devices), Wi-Fi (network, home
-  Wi-Fi back), CarPlay, system (memory, temperature, sleep, restart, power off, back to the desktop).
+  you pick one, with a 15 s undo), Bluetooth (on/off; scan, pair with a code you confirm, connect,
+  forget, through BlueZ), Wi-Fi (the networks around, join with a password, home Wi-Fi back), CarPlay,
+  system (memory, temperature, sleep, restart, power off, back to the desktop).
 
 UI text is Bulgarian. The layout is made for an 800x480 screen and scaled to the real one, so it looks
 the same at 1024x600 or 2560x1440; the monitor's resolution is never changed by itself. GTK 4 draws with
@@ -24,12 +25,17 @@ Mouse and touch both work: the session shows a pointer sized for the screen (24 
 buttons light up under the mouse, and a finger hides the pointer and the hover look until the mouse moves
 again. Targets are at least 60 px tall at 800x480; in Settings a swipe from the left edge goes home.
 
-From an app, the Home button in the bottom-left corner, or the Super key, brings the launcher back.
+From any other window, the round Home button in the bottom-left corner, or the Super key, brings the
+launcher back.
+
+While the Bluetooth page is open the car scans, is visible to phones for 3 minutes and answers pairing
+requests itself (a sheet shows the code); leaving the page stops all of it, and starting CarPlay leaves
+pairing to DiPlay.
 
 ## Build and install
 
 ```bash
-sudo apt install build-essential libgtk-4-dev libx11-dev
+sudo apt install build-essential libgtk-4-dev libx11-dev libxext-dev
 make && make test
 make deb
 sudo apt install ./car-launcher_*.deb
@@ -53,9 +59,9 @@ starts it again rather than showing the login screen.
 ## Trying it
 
 ```bash
-./car-launcher --window 800x480            # in a window on a desktop
+./car-launcher --window 800x480            # in a window, next to a running launcher; no CarPlay
 ./car-launcher --shot 800x480:home.png     # a picture of a page and exit
-./car-launcher --shot 1024x600:s.png:sound # pages: home sound display bluetooth wifi carplay system sheet toast
+./car-launcher --shot 1024x600:s.png:sound # pages: home sound display bluetooth wifi carplay system sheet toast pair password
 ```
 
 `CAR_LAUNCHER_DATA` points at another `data/` folder; `CAR_LAUNCHER_HELPER` and `CAR_LAUNCHER_PKEXEC`

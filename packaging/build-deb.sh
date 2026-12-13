@@ -35,7 +35,7 @@ Architecture: $ARCH
 Maintainer: Car Launcher <car-launcher@localhost>
 Section: x11
 Priority: optional
-Depends: libgtk-4-1, libx11-6, openbox, x11-xserver-utils, diplay
+Depends: libgtk-4-1, libx11-6, libxext6, openbox, x11-xserver-utils, diplay
 Recommends: qterminal | x-terminal-emulator, wireplumber, bluez, network-manager, librsvg2-common
 Suggests: google-chrome-stable
 Description: Home screen for a car head unit

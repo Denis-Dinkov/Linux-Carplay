@@ -1,5 +1,6 @@
 /car-launcher
 /test_carplay
+/test_wifi
 /car-launcher_*.deb
 /build/
 *.png
