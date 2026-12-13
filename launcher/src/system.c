@@ -113,15 +113,29 @@ void sys_display_set_mode(const sys_display *d, const char *mode) {
     g_free(o);
 }
 
-void sys_display_refresh(const sys_display *d) {
-    if (!d->output[0]) return;
-    /* in the background: the monitor takes a second or two to sync again */
-    /* --current: no probing every connector's EDID first, which takes a second on HDMI */
-    char *cmd = g_strdup_printf("xrandr --current --output '%s' --off; xrandr --current --output '%s' --mode '%s'%s%s; "
-                                "xset dpms force on",
-                                d->output, d->output, d->mode, d->rate[0] ? " --rate " : "", d->rate);
-    start((const char *[]){"sh", "-c", cmd, NULL});
-    g_free(cmd);
+/* $1 output, $2 mode, $3 rate or "", $4 log */
+static const char refresh_sh[] =
+    "o=$1 m=$2 log=${4:-/dev/null}; r=; [ -n \"$3\" ] && r=\"--rate $3\"\n"
+    "exec >>\"$log\" 2>&1\n"
+    /* "back to console" comes as the VT switches; X only has the screen again once it logs "Resuming": a mode set
+     * before that changes nothing, and X's own one then leaves the i915 pipe black */
+    "n=${DISPLAY#*:}; n=${n%%.*}; x=/var/log/Xorg.$n.log; [ -r \"$x\" ] || x=$HOME/.local/share/xorg/Xorg.$n.log\n"
+    "i=0; while [ $i -lt 30 ] && [ -r \"$x\" ] &&\n"
+    "  [ \"$(grep -ac 'Suspending AIGLX' \"$x\")\" -gt \"$(grep -ac 'Resuming AIGLX' \"$x\")\" ]; do sleep 0.1; i=$((i+1)); done\n"
+    "[ -r \"$x\" ] || sleep 0.5\n"
+    "echo \"$(date +%T) refresh: X has the screen after $((i*100)) ms; $o $m $3\"\n"
+    "on() { xrandr --current | grep -Eq \"^$o connected (primary )?[0-9]\"; }\n"
+    "xrandr --current --output \"$o\" --off\n"
+    "t=0; until xrandr --current --output \"$o\" --mode \"$m\" $r && on; do\n"
+    "  t=$((t+1)); [ $t -ge 8 ] && break; sleep 0.25; done\n"
+    "on || { echo \"$(date +%T) refresh: still off, --auto\"; xrandr --output \"$o\" --auto; }\n"
+    "xset dpms force on\n"
+    "on && echo \"$(date +%T) refresh: on ($t retries)\" || echo \"$(date +%T) refresh: FAILED, output off\"\n"
+    "[ \"$log\" = /dev/null ] || sync \"$log\"\n";
+
+void sys_display_refresh(const sys_display *d, const char *log) {
+    if (!d->output[0] || !d->mode[0]) return; /* without a mode, "off" would be all it did */
+    start((const char *[]){"sh", "-c", refresh_sh, "refresh", d->output, d->mode, d->rate, log ? log : "", NULL});
 }
 
 static gboolean backlight(char *name, int n, int *max) {

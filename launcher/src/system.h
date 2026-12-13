@@ -22,8 +22,10 @@ typedef struct {
 } sys_display;
 gboolean sys_display_get(sys_display *d);
 void sys_display_set_mode(const sys_display *d, const char *mode);
-/* The same mode again, off and on: wakes a pipe that came back black from the console. */
-void sys_display_refresh(const sys_display *d);
+/* The same mode again, off and on: wakes a pipe that came back black from the console. In the background: it
+ * waits for X to have the screen again (its log says so), retries, falls back to --auto, and appends what it
+ * did to log (NULL: nowhere). */
+void sys_display_refresh(const sys_display *d, const char *log);
 /* 10..100; a backlight through logind where the panel has one, else xrandr's software dimming. */
 void sys_brightness_set(const sys_display *d, int pct);
 gboolean sys_has_backlight(void);

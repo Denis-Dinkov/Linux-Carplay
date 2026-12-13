@@ -19,6 +19,7 @@
 #endif
 #include <math.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,7 +59,10 @@ static struct {
     gboolean muted, bt_on, hotspot;
     char ssid[64];
     sys_display disp;
-    /* CarPlay through DiPlay's helper */
+    /* CarPlay through DiPlay's helper; disp_before: the mode before it took the screen */
+    sys_display disp_before;
+    FILE *cp_log;
+    char cp_log_path[512];
     cp_settings set;
     GSubprocess *cp;
     GOutputStream *cp_in;
@@ -484,10 +488,41 @@ static void cp_next_line(void) {
     if (L.cp_out) g_data_input_stream_read_line_async(L.cp_out, G_PRIORITY_DEFAULT, NULL, cp_read, g_object_ref(L.cp_out));
 }
 
+/* ~/.cache/car-launcher/carplay.log (the last run: carplay.log.old): what the helper said and what we did */
+static void cp_log(const char *fmt, ...) {
+    if (L.shot) return;
+    if (!L.cp_log) {
+        char *dir = g_build_filename(g_get_user_cache_dir(), "car-launcher", NULL);
+        g_mkdir_with_parents(dir, 0700);
+        snprintf(L.cp_log_path, sizeof L.cp_log_path, "%s/carplay.log", dir);
+        char *old = g_strconcat(L.cp_log_path, ".old", NULL);
+        rename(L.cp_log_path, old);
+        g_free(old);
+        g_free(dir);
+        if (!(L.cp_log = fopen(L.cp_log_path, "a"))) return;
+    }
+    GDateTime *now = g_date_time_new_now_local();
+    char *t = g_date_time_format(now, "%T.%f");
+    g_date_time_unref(now);
+    fprintf(L.cp_log, "%.12s ", t);
+    g_free(t);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(L.cp_log, fmt, ap);
+    va_end(ap);
+    fputc('\n', L.cp_log);
+    fflush(L.cp_log);
+    fdatasync(fileno(L.cp_log)); /* a black screen ends in the power button: keep the lines before it */
+}
+
 static gboolean refresh_display(gpointer d) {
     (void)d;
     sys_display cur;
-    if (sys_display_get(&cur)) sys_display_refresh(&cur);
+    /* the mode from before CarPlay: X may still report none while it takes the screen back */
+    if (!(L.disp_before.output[0] && L.disp_before.mode[0]) && !sys_display_get(&cur)) return G_SOURCE_REMOVE;
+    const sys_display *use = L.disp_before.output[0] && L.disp_before.mode[0] ? &L.disp_before : &cur;
+    cp_log("refresh %s %s %s", use->output, use->mode, use->rate);
+    sys_display_refresh(use, L.cp_log ? L.cp_log_path : NULL);
     return G_SOURCE_REMOVE;
 }
 
@@ -495,6 +530,7 @@ static void cp_read(GObject *src, GAsyncResult *res, gpointer d) {
     GDataInputStream *in = d;
     char *line = g_data_input_stream_read_line_finish_utf8(G_DATA_INPUT_STREAM(src), res, NULL, NULL);
     if (!line || in != L.cp_out) { g_free(line); g_object_unref(in); return; }
+    if (!strstr(line, "stats ")) cp_log("%s", line);
     const char *text;
     switch (cp_classify(line, &text)) {
     case CP_LIVE: L.cps = CPS_LIVE; L.cp_text[0] = 0; break;
@@ -504,7 +540,8 @@ static void cp_read(GObject *src, GAsyncResult *res, gpointer d) {
         break;
     case CP_BACK:
         /* the console gave the screen back: X sets its mode again, and on i915 that can leave the pipe black */
-        if (L.refresh_after_carplay) g_timeout_add(100, refresh_display, NULL);
+        /* the script waits for X itself */
+        if (L.refresh_after_carplay) g_idle_add(refresh_display, NULL);
         gtk_window_present(GTK_WINDOW(L.win));
         break;
     case CP_ENDED: L.cps = CPS_WAITING; snprintf(L.cp_text, sizeof L.cp_text, "%s", text); break;
@@ -532,6 +569,8 @@ static void cp_exited(GObject *src, GAsyncResult *res, gpointer d) {
     g_subprocess_wait_finish(p, res, NULL);
     if (p == L.cp) {
         int code = g_subprocess_get_if_exited(p) ? g_subprocess_get_exit_status(p) : -1;
+        cp_log("helper exited: %s %d", g_subprocess_get_if_exited(p) ? "code" : "signal",
+               g_subprocess_get_if_exited(p) ? code : g_subprocess_get_term_sig(p));
         if (code == 126 || code == 127) snprintf(L.cp_text, sizeof L.cp_text, "Няма разрешение за CarPlay (pkexec).");
         else if (code != 0 && L.cps != CPS_OFF && !L.cp_text[0]) snprintf(L.cp_text, sizeof L.cp_text, "CarPlay спря.");
         else if (code == 0) L.cp_text[0] = 0;
@@ -556,6 +595,8 @@ static void cp_start(const char *mode) {
     const char *pk = g_getenv("CAR_LAUNCHER_PKEXEC"), *helper = g_getenv("CAR_LAUNCHER_HELPER");
     char *argv[48], buf[2048];
     cp_helper_argv(&L.set, mode, w, h, pk ? pk : "pkexec", helper ? helper : HELPER, argv, 48, buf, sizeof buf);
+    if (!sys_display_get(&L.disp_before) || !L.disp_before.mode[0]) L.disp_before = L.disp;
+    cp_log("start %s; screen %s %s %s", mode, L.disp_before.output, L.disp_before.mode, L.disp_before.rate);
     GError *e = NULL;
     L.cp = g_subprocess_newv((const char *const *)argv, G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE |
                              G_SUBPROCESS_FLAGS_STDERR_MERGE, &e);
