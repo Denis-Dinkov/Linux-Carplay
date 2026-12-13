@@ -24,7 +24,11 @@ static void vt_release(void) {
         vt_tty = -1;
     }
 #ifdef __linux__
-    if (vt_ctl >= 0 && vt_prev > 0) ioctl(vt_ctl, VT_ACTIVATE, vt_prev);
+    if (vt_ctl >= 0 && vt_prev > 0) {
+        ioctl(vt_ctl, VT_ACTIVATE, vt_prev);
+        ioctl(vt_ctl, VT_WAITACTIVE, vt_prev);
+        LOG("screen: back to console %d", vt_prev); /* a launcher on that desktop re-applies its display mode */
+    }
 #endif
     vt_prev = -1;
     audio_console(0); /* the desktop's sound server has the card again */

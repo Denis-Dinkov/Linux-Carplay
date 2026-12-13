@@ -34,6 +34,8 @@ CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "diplay")
 CONFIG = os.path.join(CONFIG_DIR, "settings.json")
 AUTOSTART = os.path.join(GLib.get_user_config_dir(), "autostart", APP_ID + ".desktop")
 SOURCE = "https://github.com/Denis-Dinkov/Linux-Carplay"
+# --settings: only the settings (a car launcher owns the connection): no connecting, no Wi-Fi release, no autostart
+SETTINGS_ONLY = "--settings" in sys.argv
 UPSTREAM = "https://github.com/shihabal3amri/DiPlay"
 
 DEFAULTS = {
@@ -514,8 +516,8 @@ class Window(Adw.ApplicationWindow):
         self.stopping = False
         self.log = []
         self.log_buffer = None
-        self.page = "home"
-        self.category = "overview"
+        self.page = "settings" if SETTINGS_ONLY else "home"
+        self.category = "connection" if SETTINGS_ONLY else "overview"
         self.breakpoints = []
         self.css = Gtk.CssProvider()
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.css,
@@ -532,6 +534,8 @@ class Window(Adw.ApplicationWindow):
         self.apply_appearance()
         self.render()
         self.connect("close-request", self.on_close)
+        if SETTINGS_ONLY:
+            return
         self.watch_bluetooth()
         if self.s["open_at_login"] and not os.path.exists(AUTOSTART):
             set_autostart(True)  # on by default, like DiPlay opening after the car starts
@@ -638,6 +642,8 @@ class Window(Adw.ApplicationWindow):
             self.go("settings")
         elif self.page == "settings" and self.category != "overview" and self.get_width() < 850:
             self.go("settings", "overview")
+        elif SETTINGS_ONLY:
+            self.close()  # no home page: the launcher is home
         else:
             self.go("home")
 
@@ -965,6 +971,8 @@ class Window(Adw.ApplicationWindow):
             pass
 
     def on_close(self, *_a):
+        if SETTINGS_ONLY:
+            return False
         if self.proc:
             self.write_helper(b"release\n")  # closing DiPlay gives the Wi-Fi back to the home network
             self.stop()
@@ -1367,4 +1375,4 @@ class App(Adw.Application):
 
 
 if __name__ == "__main__":
-    sys.exit(App().run(sys.argv))
+    sys.exit(App().run([a for a in sys.argv if a != "--settings"]))
