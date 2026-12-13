@@ -27,6 +27,8 @@ APP_ID=io.github.DenisDinkov.DiPlay
 install -Dm755 diplay "$STAGE/usr/lib/diplay/diplay"
 install -Dm755 usbmuxd_carplay.so "$STAGE/usr/lib/diplay/usbmuxd_carplay.so"
 install -Dm755 packaging/diplay-helper "$STAGE/usr/lib/diplay/diplay-helper"
+for f in assets/ic_carplay.png assets/fonts/*; do install -Dm644 "$f" "$STAGE/usr/lib/diplay/$f"; done # the console UI
+install -Dm644 packaging/diplay-kiosk.service "$STAGE/usr/lib/systemd/system/diplay-kiosk.service" # not enabled
 install -Dm755 packaging/diplay-app "$STAGE/usr/bin/diplay-app"
 sed -i "s/@VERSION@/$VERSION/" "$STAGE/usr/bin/diplay-app"
 ln -s ../lib/diplay/diplay "$STAGE/usr/bin/diplay" # the command line program, for advanced use

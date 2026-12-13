@@ -1,0 +1,16 @@
+# Car head-unit mode: DiPlay's own home screen on the console at boot, no desktop.
+# Turn on:  sudo systemctl disable sddm && sudo systemctl enable diplay-kiosk && sudo reboot
+# Back to the desktop:  sudo systemctl disable diplay-kiosk && sudo systemctl enable sddm && sudo reboot
+[Unit]
+Description=DiPlay car head unit (CarPlay home screen on the console)
+After=NetworkManager.service bluetooth.service sound.target systemd-user-sessions.service
+Wants=NetworkManager.service bluetooth.service
+
+[Service]
+ExecStart=/usr/lib/diplay/diplay-helper --mode hotspot --ui 1 --keep 1 --size 800x480
+Restart=always
+RestartSec=2
+StandardInput=null
+
+[Install]
+WantedBy=multi-user.target

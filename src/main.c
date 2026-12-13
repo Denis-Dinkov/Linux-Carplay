@@ -285,7 +285,7 @@ int main(int argc, char **argv) {
         exe_dir(dir, sizeof dir);
         snprintf(assets, sizeof assets, "%s/assets", dir);
         ui_config u = {cfg.fbdev, assets, cfg.state_dir, DIPLAY_VERSION, &set, wireless_ready, wired_available,
-                       argv, open_page};
+                       argv, open_page, iap_wifi.channel};
         ui_start(&u);
     }
     touch_start(touch); /* NULL: the first touchscreen, else the touchpad */

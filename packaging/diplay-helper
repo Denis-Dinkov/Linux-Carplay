@@ -14,6 +14,9 @@ Modes, as in DiPlay:
   release  give the Wi-Fi card back to the home network: stop DiPlay's access point and let NetworkManager
            connect again (the window runs it when it closes, when it opens and from "Home Wi-Fi")
 
+Kiosk (--ui 1, the diplay-kiosk service): diplay shows its own car home screen on the console instead of the
+window, and runs until the service stops (stdin is not watched).
+
 Everything is also written to /run/diplay/diplay.log (readable by the user) for diagnostics.
 """
 import json
@@ -49,6 +52,7 @@ PATTERNS = {
     "--phone": r"[0-9A-F]{2}(:[0-9A-F]{2}){5}",
     "--charge": r"2400|1500|1000|500",
     "--keep": r"0|1",
+    "--ui": r"0|1",
 }
 
 log_file = None
@@ -675,7 +679,10 @@ def main():
     w, h = opts["--size"].split("x")
     cmd = [LIB + "/diplay", "-m", "local:" + MFI, "-s", STATE, "-n", opts["--name"],
            "-W", w, "-H", h, "-f", opts["--fps"], "-p", opts["--pcm"],
-           "-N"]  # the window is diplay-app (GTK); no framebuffer UI of its own
+           ]
+    kiosk = opts.get("--ui") == "1"
+    if not kiosk:
+        cmd.append("-N")  # the window is diplay-app (GTK); no framebuffer UI of its own
     if opts["--rhd"] == "1":
         cmd.append("-r")
     if "--phone" in opts and opts["--mode"] != "usb":
@@ -727,7 +734,8 @@ def main():
             pass
         stop()
 
-    threading.Thread(target=watch_stdin, daemon=True).start()
+    if not kiosk:
+        threading.Thread(target=watch_stdin, daemon=True).start()
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, stop)
     for raw in iter(proc.stdout.readline, b""):
