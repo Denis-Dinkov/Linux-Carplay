@@ -1,0 +1,20 @@
+#!/bin/sh
+# The "Car Launcher" X session: openbox for the windows, the launcher full screen, nothing else.
+xset s off -dpms 2>/dev/null   # a car screen never blanks by itself
+xset s noblank 2>/dev/null
+
+# A mouse pointer every app shows alike, sized for the screen: 24 px at 800x480, 48 px at 2560x1440.
+mode=$(xrandr --current 2>/dev/null | awk '/\*/ {print $1; exit}')
+w=${mode%x*} h=${mode#*x}
+case "$w$h" in *[!0-9]*|'') w=800 h=480 ;; esac
+size=$(( w * 480 < h * 800 ? w * 24 / 800 : h * 24 / 480 ))
+size=$(( size < 24 ? 24 : size > 48 ? 48 : size ))
+for theme in breeze_cursors Adwaita; do
+    [ -d "/usr/share/icons/$theme/cursors" ] && break
+done
+export XCURSOR_THEME="$theme" XCURSOR_SIZE="$size"
+printf 'Xcursor.theme: %s\nXcursor.size: %s\n' "$theme" "$size" | xrdb -merge 2>/dev/null
+xsetroot -cursor_name left_ptr 2>/dev/null   # not the X over the bare screen
+
+openbox --config-file /usr/share/car-launcher/openbox.xml &
+exec car-launcher
