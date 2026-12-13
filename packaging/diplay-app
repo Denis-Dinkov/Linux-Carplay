@@ -537,6 +537,8 @@ class Window(Adw.ApplicationWindow):
             set_autostart(True)  # on by default, like DiPlay opening after the car starts
         if self.s["connect_on_open"]:
             GLib.timeout_add(300, self.connect_default)
+        elif not self.s["keep_hotspot"]:
+            self.release_wifi()  # a crashed earlier run may have left the card as our hotspot
 
     # -------------------------------------------------------------- appearance
     def night(self):
@@ -963,8 +965,24 @@ class Window(Adw.ApplicationWindow):
             pass
 
     def on_close(self, *_a):
-        self.stop()
+        if self.proc:
+            self.write_helper(b"release\n")  # closing DiPlay gives the Wi-Fi back to the home network
+            self.stop()
+        else:
+            self.release_wifi()
         return False
+
+    def release_wifi(self, *_a):
+        """Home Wi-Fi back from whatever a previous run left (our hotspot, an unmanaged card)."""
+        if self.proc:
+            self.write_helper(b"release\n")
+            self.stop()
+            return
+        try:
+            subprocess.Popen(([PKEXEC] if PKEXEC else []) + [HELPER, "--mode", "release"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            self.add_log("app: release failed: %s" % e)
 
     def watch_bluetooth(self):
         """"Connect when the selected iPhone reconnects": BlueZ reports Connected on the chosen phone."""
@@ -1164,6 +1182,8 @@ class Window(Adw.ApplicationWindow):
                      self.switch("ask_iphone")),
         ])
         self.section(content, _("Wireless connection"), [
+            self.row("Домашна Wi-Fi", "Спира CarPlay хотспота и връща картата към нормалната Wi-Fi мрежа.",
+                     button("Върни домашната Wi-Fi", click=self.release_wifi)),
             self.row(_("Keep the hotspot on between connections"),
                      _("DiPlay's Wi-Fi stays on after CarPlay ends, as a car's hotspot does, so the next connection skips its start-up. Off: it stops with CarPlay."),
                      self.switch("keep_hotspot"))])

@@ -61,8 +61,10 @@ static snd_pcm_t *open_playback(const char *device) {
     snd_pcm_t *pcm;
     int err = snd_pcm_open(&pcm, device, SND_PCM_STREAM_PLAYBACK, 0);
     if (err < 0) { fprintf(stderr, "audio: open %s: %s\n", device, snd_strerror(err)); return NULL; }
-    /* Short hardware buffer: the jitter buffers live in the per-stream rings. */
-    if ((err = snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, RATE, 1, 50000)) < 0) {
+    /* Short hardware buffer: the jitter buffers live in the per-stream rings. With fewer than 4 cores the video
+     * can keep the audio thread off the CPU for longer than 50 ms (xruns on a 2-core Celeron), so 100 ms there. */
+    unsigned latency_us = sysconf(_SC_NPROCESSORS_ONLN) < 4 ? 100000 : 50000;
+    if ((err = snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 2, RATE, 1, latency_us)) < 0) {
         fprintf(stderr, "audio: %s: %s\n", device, snd_strerror(err));
         snd_pcm_close(pcm);
         return NULL;

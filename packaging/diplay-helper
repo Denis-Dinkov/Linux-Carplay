@@ -11,6 +11,8 @@ Modes, as in DiPlay:
            virtual access-point interface beside the normal Wi-Fi, run by NetworkManager, WPA2, with its own
            name and password. The iPhone gets both over Bluetooth (iAP2 0x5703) and joins it directly.
   wifi     wireless over the Wi-Fi this computer is already on ("Existing Wi-Fi / Same LAN", diplay -a)
+  release  give the Wi-Fi card back to the home network: stop DiPlay's access point and let NetworkManager
+           connect again (the window runs it when it closes, when it opens and from "Home Wi-Fi")
 
 Everything is also written to /run/diplay/diplay.log (readable by the user) for diagnostics.
 """
@@ -37,7 +39,7 @@ P2P_ADDR = "192.168.78.1"
 WPA_DIR = "/run/wpa_supplicant"  # NetworkManager's wpa_supplicant (-O DIR=/run/wpa_supplicant)
 
 PATTERNS = {
-    "--mode": r"usb|wifi|hotspot|p2p",
+    "--mode": r"usb|wifi|hotspot|p2p|release",
     "--channel": r"auto|auto5|auto2|[1-9]|1[01]|36|40|44|48|149|153|157|161|165",
     "--name": r"[A-Za-z0-9 ._-]{1,32}",
     "--size": r"[0-9]{3,4}x[0-9]{3,4}",
@@ -642,14 +644,33 @@ def p2p_up(choice):
 
 
 # ------------------------------------------------------------------------------------------- main
+def release():
+    """The home Wi-Fi back, whatever a previous run left: our access point, our DHCP server, an unmanaged card."""
+    if subprocess.run(["pgrep", "-x", "diplay"], stdout=subprocess.DEVNULL).returncode == 0:
+        log("helper: CarPlay is running; the Wi-Fi stays with it")
+        return
+    hotspot_down()
+    station_restore()
+    sta = wifi_station()[0]
+    if sta:
+        run("nmcli", "device", "set", sta, "managed", "yes")
+        run("nmcli", "device", "set", sta, "autoconnect", "yes")
+        run("nmcli", "radio", "wifi", "on")
+        r = run("nmcli", "device", "connect", sta)
+        log("wifi: home Wi-Fi on %s: %s" % (sta, r.stdout.strip()))
+
+
 def main():
     global log_file
     if os.geteuid() != 0:
         fail("must run as root (pkexec)")
     os.makedirs(LOGDIR, mode=0o755, exist_ok=True)
-    log_file = open(os.path.join(LOGDIR, "diplay.log"), "w")
+    log_file = open(os.path.join(LOGDIR, "diplay.log"), "a" if "release" in sys.argv else "w")  # keep the last session
     os.chmod(os.path.join(LOGDIR, "diplay.log"), 0o644)
     opts = parse(sys.argv[1:])
+    if opts["--mode"] == "release":
+        release()
+        return
     os.makedirs(STATE, mode=0o700, exist_ok=True)
     w, h = opts["--size"].split("x")
     cmd = [LIB + "/diplay", "-m", "local:" + MFI, "-s", STATE, "-n", opts["--name"],
@@ -693,10 +714,14 @@ def main():
     console = {}
 
     def watch_stdin():
-        """Lines from the window: "open" shows CarPlay again ("Open CarPlay"); end of input stops it."""
+        """Lines from the window: "open" shows CarPlay again ("Open CarPlay"); "release" before the window closes
+        gives the Wi-Fi card back to the home network instead of keeping the hotspot; end of input stops it."""
+        nonlocal keep
         try:
             for line in sys.stdin.buffer:
-                if line.strip() == b"open" and proc.poll() is None:
+                if line.strip() == b"release":
+                    keep = False
+                elif line.strip() == b"open" and proc.poll() is None:
                     os.kill(proc.pid, signal.SIGUSR1)  # diplay takes its console back and asks for a fresh frame
         except OSError:
             pass
