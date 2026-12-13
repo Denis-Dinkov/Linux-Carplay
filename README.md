@@ -40,13 +40,15 @@ Chrome: download `google-chrome-stable_current_amd64.deb` from google.com/chrome
 
 ## Start it after boot
 
-Pick **Car Launcher** as the session on the login screen, or make it sddm's autologin session:
+Pick **Car Launcher** as the session on the login screen, or make it sddm's autologin session. Lubuntu
+keeps its autologin in `/etc/sddm.conf`, which wins over `/etc/sddm.conf.d/`, so change it there:
 
 ```bash
-printf '[Autologin]\nUser=%s\nSession=car-launcher.desktop\n' "$USER" | sudo tee /etc/sddm.conf.d/zz-car-launcher.conf
+sudo sed -i 's/^Session=.*/Session=car-launcher.desktop/' /etc/sddm.conf && sudo systemctl restart sddm
 ```
 
-Back to LXQt: Settings → Система → Изход към работния плот, then choose LXQt (or delete that file).
+Back to LXQt: the same with `Session=Lubuntu`. With sddm's `Relogin=true`, logging out of the launcher
+starts it again rather than showing the login screen.
 
 ## Trying it
 
