@@ -66,13 +66,25 @@ test: test_pacer test_proto
 	./test_pacer
 	./test_proto
 	python3 -I tests/test_helper_wifi.py
+	python3 -I tests/test_launcher_contract.py
+	$(MAKE) -C launcher test
 
 # The installable app: diplay_<version>_<arch>.deb (menu entry, window, settings). sudo apt install ./diplay_*.deb
 deb:
 	packaging/build-deb.sh
 
+# Car Launcher (launcher/): the head unit's home screen, its own package car-launcher_<version>_<arch>.deb.
+launcher:
+	$(MAKE) -C launcher
+
+launcher-deb:
+	$(MAKE) -C launcher deb
+
+# A whole head unit on a new machine (asks for sudo): ./setup.sh, see README.
+
 clean:
 	rm -rf build
 	rm -f diplay usbmuxd_carplay.so replay fake_iphone test_pacer test_proto
+	$(MAKE) -C launcher clean
 
-.PHONY: all test clean deb
+.PHONY: all test clean deb launcher launcher-deb

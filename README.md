@@ -7,6 +7,28 @@ Apple CarPlay на Linux компютър: безжично (Wi-Fi + Bluetooth) 
 
 Стабилна версия: **v1**.
 
+## Мултимедия за кола с една команда
+
+Стар лаптоп като мултимедия: след включване на цял екран е **Car Launcher** (`launcher/`): CarPlay, Chrome,
+терминал и настройки на колата (звук, екран, Bluetooth, Wi-Fi). На Ubuntu / Lubuntu:
+
+```bash
+sudo apt install -y git
+```
+
+```bash
+git clone --recurse-submodules --shallow-submodules https://github.com/Denis-Dinkov/Linux-Carplay.git
+```
+
+```bash
+cd Linux-Carplay && ./setup.sh --all
+```
+
+`setup.sh` слага инструментите, пуска тестовете, прави и инсталира двата пакета (`diplay` и
+`car-launcher`), Google Chrome (`--chrome`) и автоматичен вход в Car Launcher след включване (`--autologin`,
+за sddm и LightDM). Иска паролата за sudo. Обновяване: `git pull && ./setup.sh`. Подробности за launcher-а:
+[launcher/README.md](launcher/README.md).
+
 ## Инсталиране на нова машина
 
 Нужни са Wi-Fi и Bluetooth на компютъра и iPhone с включени Wi-Fi и Bluetooth. Тествано на Ubuntu 26.04

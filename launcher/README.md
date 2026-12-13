@@ -3,7 +3,7 @@
 The home screen of a car head unit built from an old laptop: one full-screen launcher on a small X
 session (openbox, no desktop), with
 
-- **CarPlay** through [DiPlay for Linux](https://github.com/Denis-Dinkov/Linux-Carplay) (its root helper,
+- **CarPlay** through DiPlay, the rest of this repository (its root helper,
   `/usr/lib/diplay/diplay-helper`, with the settings DiPlay's window saved),
 - **Chrome** (Google Chrome, else Chromium), started with flags that keep it small on 2 GB of RAM,
 - a **terminal** (qterminal),
@@ -34,19 +34,22 @@ pairing to DiPlay.
 
 ## Build and install
 
+A new machine: `./setup.sh --all` at the top of the repository (DiPlay, this launcher, Chrome, autologin).
+Only the launcher, from the top of the repository:
+
 ```bash
 sudo apt install build-essential libgtk-4-dev libx11-dev libxext-dev
-make && make test
-make deb
-sudo apt install ./car-launcher_*.deb
+make launcher-deb
+sudo apt install ./launcher/car-launcher_*.deb
 ```
 
-Chrome: download `google-chrome-stable_current_amd64.deb` from google.com/chrome, then
-`sudo apt install ./google-chrome-stable_current_amd64.deb`.
+`make test` at the top runs this folder's tests too, and `tests/test_launcher_contract.py`: the helper
+options, stdin commands and log lines the launcher relies on must still be there in DiPlay.
 
 ## Start it after boot
 
-Pick **Car Launcher** as the session on the login screen, or make it sddm's autologin session. Lubuntu
+`./setup.sh --autologin` does this. By hand: pick **Car Launcher** as the session on the login screen, or make
+it sddm's autologin session. Lubuntu
 keeps its autologin in `/etc/sddm.conf`, which wins over `/etc/sddm.conf.d/`, so change it there:
 
 ```bash
@@ -57,6 +60,8 @@ Back to LXQt: the same with `Session=Lubuntu`. With sddm's `Relogin=true`, loggi
 starts it again rather than showing the login screen.
 
 ## Trying it
+
+In this folder, after `make`:
 
 ```bash
 ./car-launcher --window 800x480            # in a window, next to a running launcher; no CarPlay
